@@ -9,8 +9,12 @@ final class GamePrepDelegate: NSObject, NSApplicationDelegate {
     private let model = GamePrepModel()
     /// 持有登录项管理对象，在启动和打开设置时同步系统状态。
     private let loginItem = LoginItemSettings()
+    /// 显示器变化时统一刷新逻辑屏幕，供角标和准星定位。
+    private let displays = GameOverlayDisplays()
     /// 持有独立游戏监控和持久化的浮层设置。
-    private let monitor = GameMonitor()
+    private lazy var monitor = GameMonitor(displays: displays)
+    /// 菜单栏和设置页操作同一个准星，切换前台应用时继续显示。
+    private lazy var crosshair = GameCrosshair(displays: displays)
     /// 保持系统状态栏按钮存活，直到用户退出工具。
     private var statusItem: NSStatusItem?
     /// 复用设置窗口及其滚动位置，关闭窗口时保留窗口实例。
@@ -48,11 +52,14 @@ final class GamePrepDelegate: NSObject, NSApplicationDelegate {
 
     /// 热插拔和镜像变化后重新计算浮层所在的逻辑屏幕。
     func applicationDidChangeScreenParameters(_ notification: Notification) {
+        displays.refresh()
         monitor.refreshDisplays()
+        crosshair.refreshPosition()
     }
 
     /// 退出工具前主动关闭浮层并回收正在运行的采集器。
     func applicationWillTerminate(_ notification: Notification) {
+        crosshair.setEnabled(false)
         monitor.shutdown()
     }
 
@@ -62,12 +69,13 @@ final class GamePrepDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
-    /// 左键打开设置。右键立即开启监控浮层，并在首次确认后执行游戏准备动作。
+    /// 左键打开设置。右键立即打开准星和监控开关，并在首次确认后执行游戏准备动作。
     @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
         guard NSApp.currentEvent?.type == .rightMouseUp else {
             showSettings()
             return
         }
+        crosshair.setEnabled(true)
         if !monitor.isEnabled { monitor.isEnabled = true }
         guard model.hasConfigured else {
             showSettings()
@@ -94,9 +102,12 @@ final class GamePrepDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// 切换前台应用时更新独立监控的数据源，关闭浮层时不会启动采样。
+    /// 切换前台应用时分别更新准星位置和监控数据源，两个浮层各自响应自己的开关。
     @objc private nonisolated func foregroundApplicationChanged(_ notification: Notification) {
-        Task { @MainActor in monitor.foregroundChanged() }
+        Task { @MainActor in
+            crosshair.refreshPosition()
+            monitor.foregroundChanged()
+        }
     }
 
     /// 打开或唤回白名单及执行结果窗口。
@@ -117,7 +128,7 @@ final class GamePrepDelegate: NSObject, NSApplicationDelegate {
             window.isReleasedWhenClosed = false
             window.contentMinSize = NSSize(width: 510, height: 420)
             window.contentViewController = NSHostingController(rootView: SettingsView(
-                model: model, loginItem: loginItem, monitor: monitor
+                model: model, loginItem: loginItem, monitor: monitor, crosshair: crosshair
             ))
             window.setFrameAutosaveName("GamePrepSettings")
             if !window.setFrameUsingName("GamePrepSettings") { window.center() }

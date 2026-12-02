@@ -16,25 +16,8 @@ final class GameMonitorHUD {
 
     /// 创建能加入游戏全屏空间的非激活面板，并让所有鼠标事件透传给后面的窗口。
     private func makePanel() -> NSPanel {
-        let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 1, height: 1),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.isReleasedWhenClosed = false
-        panel.isFloatingPanel = true
-        panel.level = .floating
-        panel.collectionBehavior = [.canJoinAllApplications, .canJoinAllSpaces, .ignoresCycle]
-        panel.hidesOnDeactivate = false
-        panel.ignoresMouseEvents = true
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = false
-        panel.animationBehavior = .none
-        panel.contentView = content
         content.setAccessibilityElement(true)
-        return panel
+        return makeGameOverlayPanel(content: content)
     }
 
     /// 以整块屏幕的边缘摆放角标，上方避开菜单栏和开孔，透明度同时应用于文字和底板。

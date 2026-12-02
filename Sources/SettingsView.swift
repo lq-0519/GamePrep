@@ -10,6 +10,8 @@ struct SettingsView: View {
     @ObservedObject var loginItem: LoginItemSettings
     /// 持久化监控样式，并在会话中应用指标选择。
     @ObservedObject var monitor: GameMonitor
+    /// 与菜单栏共用准星的显示状态和颜色，设置窗口关闭后仍由应用代理持有。
+    @ObservedObject var crosshair: GameCrosshair
 
     /// 以应用标识判断保留状态，使预览和退出流程使用同一种匹配方式。
     private var allowedIDs: Set<String> {
@@ -29,6 +31,7 @@ struct SettingsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     launchAtLogin
+                    crosshairSettings
                     GameMonitorSettingsView(monitor: monitor)
                     if model.isRunning || model.result != nil {
                         executionResult
@@ -94,6 +97,32 @@ struct SettingsView: View {
                         .foregroundStyle(.red)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(4)
+        }
+    }
+
+    /// 直接开关当前准星，或通过四个常用预设和系统选色器更改本机保存的颜色。
+    private var crosshairSettings: some View {
+        GroupBox("屏幕准星") {
+            VStack(alignment: .leading, spacing: 10) {
+                Toggle("显示屏幕准星", isOn: Binding(get: { crosshair.isEnabled }, set: crosshair.setEnabled))
+                    .toggleStyle(.switch)
+                HStack(spacing: 8) {
+                    ColorPicker("颜色", selection: Binding(
+                        get: { Color(nsColor: crosshair.color) },
+                        set: { crosshair.setColor(NSColor($0)) }
+                    ), supportsOpacity: false)
+                    .fixedSize()
+                    Button("白色") { crosshair.setColor(.white) }
+                    Button("红色") { crosshair.setColor(.red) }
+                    Button("蓝色") { crosshair.setColor(.blue) }
+                    Button("绿色") { crosshair.setColor(.green) }
+                }
+                Text("右键点击菜单栏手柄会开启准星。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(4)
