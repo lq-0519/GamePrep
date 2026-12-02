@@ -62,7 +62,7 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("游戏模式")
                     .font(.title2.bold())
-                Text("右键点击菜单栏的手柄图标运行。")
+                Text(model.isGameModeEnabled ? "游戏模式已开启，右键点击菜单栏手柄可关闭。" : "右键点击菜单栏手柄可开启游戏模式。")
                     .foregroundStyle(.secondary)
             }
             Spacer()
@@ -120,7 +120,7 @@ struct SettingsView: View {
                     Button("蓝色") { crosshair.setColor(.blue) }
                     Button("绿色") { crosshair.setColor(.green) }
                 }
-                Text("右键点击菜单栏手柄会开启准星。")
+                Text("准星随游戏模式开启和关闭，也可以在这里单独切换。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -208,10 +208,14 @@ struct SettingsView: View {
                         Text("正在执行游戏模式…")
                     }
                 } else if let result = model.result {
-                    Text(result.finishedAt, format: .dateTime.month().day().hour().minute())
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    HStack {
+                        Text(result.didExitGameMode == true ? "关闭游戏模式" : "开启游戏模式")
+                        Text(result.finishedAt, format: .dateTime.month().day().hour().minute())
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
 
+                    if let trackpad = result.trackpad { stepRow(trackpad) }
                     stepRow(result.input)
                     if let audio = result.externalAudio { stepRow(audio) }
                     if let display = result.externalDisplay { stepRow(display) }
@@ -219,7 +223,7 @@ struct SettingsView: View {
                     if let finder = result.finder { stepRow(finder) }
                     if let crossOver = result.crossOver { stepRow(crossOver) }
 
-                    if result.closed.isEmpty && result.remaining.isEmpty {
+                    if result.didExitGameMode != true && result.closed.isEmpty && result.remaining.isEmpty {
                         Text("本次没有需要退出的应用。")
                             .foregroundStyle(.secondary)
                     } else {

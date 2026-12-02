@@ -19,6 +19,10 @@ final class GamePrepDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     /// 复用设置窗口及其滚动位置，关闭窗口时保留窗口实例。
     private var settingsWindow: NSWindow?
+    /// 最后一次右键所要求的状态，连续点击时按最新选择决定是否还需切换。
+    private var wantsGameMode = false
+    /// 同一时间仅执行一组系统操作，确保退出静音发生在开启音量设置完成之后。
+    private var modeTask: Task<Void, Never>?
 
     /// 安装菜单栏按钮和默认登录项，手动首次打开时显示设置。
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -31,6 +35,8 @@ final class GamePrepDelegate: NSObject, NSApplicationDelegate {
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
             button.setAccessibilityLabel("游戏模式")
         }
+        wantsGameMode = model.isGameModeEnabled
+        if wantsGameMode { crosshair.setEnabled(true) }
         updateStatus()
 
         let center = NSWorkspace.shared.notificationCenter
@@ -69,25 +75,29 @@ final class GamePrepDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
-    /// 左键打开设置。右键立即打开准星和监控开关，并在首次确认后执行游戏准备动作。
+    /// 左键打开设置。右键立即切换两个浮层，再按最新目标串行执行开启或退出动作。
     @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
         guard NSApp.currentEvent?.type == .rightMouseUp else {
             showSettings()
             return
         }
-        crosshair.setEnabled(true)
-        if !monitor.isEnabled { monitor.isEnabled = true }
         guard model.hasConfigured else {
             showSettings()
             return
         }
-        guard !model.isRunning else { return }
-        sender.image = NSImage(systemSymbolName: "hourglass", accessibilityDescription: "游戏模式执行中")
-        sender.toolTip = "游戏模式执行中 · 左键查看进度"
-        Task { @MainActor in
-            await model.run()
-            updateStatus()
+        wantsGameMode.toggle()
+        crosshair.setEnabled(wantsGameMode)
+        monitor.isEnabled = wantsGameMode
+        if modeTask == nil {
+            modeTask = Task { @MainActor in
+                while wantsGameMode != model.isGameModeEnabled {
+                    await model.setGameModeEnabled(wantsGameMode)
+                }
+                modeTask = nil
+                updateStatus()
+            }
         }
+        updateStatus()
     }
 
     /// 更新设置页的进程列表，并让浮层丢弃已退出进程的帧率数据。
@@ -147,11 +157,16 @@ final class GamePrepDelegate: NSObject, NSApplicationDelegate {
         return event.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
     }
 
-    /// 还原菜单栏图标，最近一次结果留在设置页查看。
+    /// 用实心手柄表示已开启，切换期间显示沙漏。提示文字随下一次右键的动作一起更新。
     private func updateStatus() {
         guard let button = statusItem?.button else { return }
-        button.image = NSImage(systemSymbolName: "gamecontroller", accessibilityDescription: "游戏模式")
-        button.toolTip = "游戏模式 · 左键设置 · 右键执行"
+        let action = wantsGameMode ? "关闭" : "开启"
+        let state = modeTask != nil ? "切换中" : (wantsGameMode ? "已开启" : "已关闭")
+        let symbol = modeTask != nil ? "hourglass" : (wantsGameMode ? "gamecontroller.fill" : "gamecontroller")
+        let description = "游戏模式\(state) · 左键设置 · 右键\(action)"
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: description)
+        button.setAccessibilityLabel(description)
+        button.toolTip = description
     }
 }
 

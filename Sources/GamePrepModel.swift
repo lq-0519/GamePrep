@@ -34,6 +34,10 @@ struct RunResult: Codable {
     let externalDisplay: StepResult?
     /// 打开或唤回 CrossOver 的结果，旧版记录中没有这一项。
     let crossOver: StepResult?
+    /// 本次是否为关闭操作。旧版记录缺省，按开启游戏模式展示。
+    let didExitGameMode: Bool?
+    /// 设置第 8 档或恢复原速度的实际结果，旧版记录缺省。
+    let trackpad: StepResult?
 }
 
 /// 协调白名单、当前运行应用和游戏模式。所有工作区访问都在主线程进行。
@@ -55,8 +59,10 @@ final class GamePrepModel: ObservableObject {
     @Published private(set) var whitelist: [AppEntry] = []
     /// 最近一次完整执行的结果，重新打开工具后仍可查看。
     @Published private(set) var result: RunResult?
-    /// 执行期间冻结白名单设置并忽略重复触发。
+    /// 系统操作进行时冻结白名单，菜单栏等当前操作结束后再处理新的目标状态。
     @Published private(set) var isRunning = false
+    /// 游戏会话是否已开启，重启工具后仍能用下一次右键恢复原速度。
+    @Published private(set) var isGameModeEnabled: Bool
     /// 首次核对白名单后才允许执行，避免安装后第一次点击误退应用。
     @Published private(set) var hasConfigured: Bool
 
@@ -72,10 +78,13 @@ final class GamePrepModel: ObservableObject {
     private let setupKey = "gamePrepSetupComplete"
     /// 上次执行结果对应的偏好设置键。
     private let resultKey = "gamePrepLastResult"
+    /// 持久化独立的游戏模式开关，使手动调整准星或监控不影响下一次右键的方向。
+    private let gameModeKey = "gamePrepModeEnabled"
 
     /// 读取本机白名单及上次结果，等设置页打开后再刷新运行列表。
     init() {
         hasConfigured = defaults.bool(forKey: setupKey)
+        isGameModeEnabled = defaults.bool(forKey: gameModeKey)
         if let data = defaults.data(forKey: whitelistKey),
            let saved = try? JSONDecoder().decode([SavedApp].self, from: data) {
             whitelist = Self.sorted(saved.map(makeEntry))
@@ -151,15 +160,37 @@ final class GamePrepModel: ObservableObject {
         defaults.set(true, forKey: setupKey)
     }
 
-    /// 清理目标应用，准备外屏和系统声音，最后打开 CrossOver，并记录各项结果。
-    func run() async {
-        guard hasConfigured, !isRunning else { return }
+    /// 串行切换系统设置并保存结果。开启前先标记会话，退出步骤结束后才清除标记。
+    func setGameModeEnabled(_ enabled: Bool) async {
+        guard hasConfigured, !isRunning, enabled != isGameModeEnabled else { return }
         isRunning = true
         defer {
             isRunning = false
             refreshRunningApps()
         }
 
+        let completed: RunResult
+        if enabled {
+            isGameModeEnabled = true
+            defaults.set(true, forKey: gameModeKey)
+            completed = await enterGameMode()
+        } else {
+            let trackpad = GameTrackpad.setGameMode(false)
+            let input = SystemControls.selectInput(.doubao)
+            let volume = await SystemControls.setOutputVolume(muted: true)
+            completed = RunResult(finishedAt: Date(), closed: [], remaining: [], input: input, volume: volume,
+                                  finder: nil, externalAudio: nil, externalDisplay: nil, crossOver: nil,
+                                  didExitGameMode: true, trackpad: trackpad)
+            isGameModeEnabled = false
+            defaults.set(false, forKey: gameModeKey)
+        }
+        result = completed
+        if let data = try? JSONEncoder().encode(completed) { defaults.set(data, forKey: resultKey) }
+    }
+
+    /// 保存原触控板速度，准备输入法、声音及外屏，完成应用清理后再打开 CrossOver。
+    private func enterGameMode() async -> RunResult {
+        let trackpad = GameTrackpad.setGameMode(true)
         let allowed = Set(whitelist.map(\.id))
         let targets = eligibleApplications().compactMap { app -> (id: String, name: String, app: NSRunningApplication)? in
             guard let id = app.bundleIdentifier, !allowed.contains(id) else { return nil }
@@ -170,7 +201,7 @@ final class GamePrepModel: ObservableObject {
             _ = target.app.terminate()
         }
 
-        let input = SystemControls.selectABC()
+        let input = SystemControls.selectInput(.abc)
         async let finder = SystemControls.closeFinderWindows()
 
         // 清理应用和外屏准备可同时进行，退出确认仍按原来的等待上限处理。
@@ -180,7 +211,7 @@ final class GamePrepModel: ObservableObject {
         if external.audio?.succeeded == true, GameAudioOutput.currentDeviceHasAdjustableVolume() == false {
             volume = .skipped("显示器音量由设备控制，跳过系统音量 50% 设置。")
         } else {
-            volume = await SystemControls.setVolumeToFiftyPercent()
+            volume = await SystemControls.setOutputVolume(muted: false)
         }
 
         while ContinuousClock.now < deadline && targets.contains(where: { !$0.app.isTerminated }) {
@@ -199,7 +230,7 @@ final class GamePrepModel: ObservableObject {
         }
         let finderResult = await finder
         let crossOver = await openCrossOver()
-        let completed = RunResult(
+        return RunResult(
             finishedAt: Date(),
             closed: closed.sorted { $0.localizedStandardCompare($1) == .orderedAscending },
             remaining: remaining.sorted { $0.localizedStandardCompare($1) == .orderedAscending },
@@ -208,10 +239,10 @@ final class GamePrepModel: ObservableObject {
             finder: finderResult,
             externalAudio: external.audio,
             externalDisplay: external.display,
-            crossOver: crossOver
+            crossOver: crossOver,
+            didExitGameMode: false,
+            trackpad: trackpad
         )
-        result = completed
-        if let data = try? JSONEncoder().encode(completed) { defaults.set(data, forKey: resultKey) }
     }
 
     /// 仅选可清理的普通应用，设置预览和执行过程都避开 CrossOver、Finder 及系统桌面组件。

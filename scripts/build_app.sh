@@ -56,12 +56,12 @@ mkdir -p "$bundle/Contents/MacOS"
 cp "$project_dir/Resources/Info.plist" "$bundle/Contents/Info.plist"
 /usr/bin/plutil -lint "$bundle/Contents/Info.plist"
 
-# 直接用本机工具链生成可执行文件，模块缓存和应用包均放在仓库外。
+# 复用本机已有的系统框架模块缓存，应用包仍在仓库外的临时目录构建。
 sdk_path="$(xcrun --sdk macosx --show-sdk-path)"
 xcrun --sdk macosx swiftc \
     -sdk "$sdk_path" \
     -target "$(uname -m)-apple-macosx14.0" \
-    -module-cache-path "$working_dir/module-cache" \
+    -module-cache-path "$(getconf DARWIN_USER_CACHE_DIR)/clang/ModuleCache" \
     -O -o "$bundle/Contents/MacOS/$app_name" \
     "$project_dir"/Sources/*.swift
 
@@ -69,7 +69,6 @@ xcrun --sdk macosx swiftc \
 /usr/bin/codesign --verify --strict "$bundle"
 
 if [[ "$#" -eq 0 ]]; then
-    rm -rf "$working_dir/module-cache"
     keep_build=true
     printf '已构建：%s\n' "$bundle"
     exit 0

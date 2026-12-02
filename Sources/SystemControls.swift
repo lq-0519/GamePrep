@@ -27,45 +27,53 @@ struct StepResult: Codable, Sendable {
 
 /// 集中处理游戏模式中的 Finder 窗口、系统输入源和输出音量操作。
 enum SystemControls {
-    /// 用稳定的系统标识定位 ABC，避免受系统显示语言影响。
-    private static let abcID = "com.apple.keylayout.ABC"
+    /// 游戏使用 ABC，退出后选择豆包的拼音输入模式。系统切换需要具体模式的标识。
+    enum KeyboardInput: String {
+        /// macOS 自带的 ABC 键盘布局。
+        case abc = "com.apple.keylayout.ABC"
+        /// 豆包输入法可供系统直接选中的拼音模式。
+        case doubao = "com.bytedance.inputmethod.doubaoime.pinyin"
 
-    /// 在主线程选择已启用的 ABC 输入源，并回读系统当前的输入源。
+        /// 用设置页中的名称说明本次选择和回读的结果。
+        var name: String { self == .abc ? "ABC" : "豆包" }
+    }
+
+    /// 在已启用的输入源中选择指定布局或输入模式，并按标识回读核对。
     @MainActor
-    static func selectABC() -> StepResult {
+    static func selectInput(_ input: KeyboardInput) -> StepResult {
         let filter: [String: Any] = [
-            kTISPropertyInputSourceID as String: abcID,
+            kTISPropertyInputSourceID as String: input.rawValue,
             kTISPropertyInputSourceIsSelectCapable as String: true
         ]
 
         guard
             let sources = TISCreateInputSourceList(filter as CFDictionary, false)?.takeRetainedValue(),
-            let abc = (sources as NSArray as? [TISInputSource])?.first
+            let source = (sources as NSArray as? [TISInputSource])?.first
         else {
-            return StepResult(succeeded: false, message: "ABC 输入法不可用，请在系统键盘设置中启用 ABC。")
+            return StepResult(succeeded: false, message: "\(input.name) 输入法不可用，请在系统键盘设置中启用它。")
         }
 
-        let status = TISSelectInputSource(abc)
+        let status = TISSelectInputSource(source)
         guard status == noErr else {
-            return StepResult(succeeded: false, message: "切换 ABC 失败（系统错误 \(status)）。")
+            return StepResult(succeeded: false, message: "切换到\(input.name)失败（系统错误 \(status)）。")
         }
 
         guard
             let current = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
             let identifier = TISGetInputSourceProperty(current, kTISPropertyInputSourceID),
-            Unmanaged<CFString>.fromOpaque(identifier).takeUnretainedValue() as String == abcID
+            Unmanaged<CFString>.fromOpaque(identifier).takeUnretainedValue() as String == input.rawValue
         else {
-            return StepResult(succeeded: false, message: "系统当前输入源未切换到 ABC。")
+            return StepResult(succeeded: false, message: "系统当前输入源未切换到\(input.name)。")
         }
 
-        return StepResult(succeeded: true, message: "输入法已切换到 ABC。")
+        return StepResult(succeeded: true, message: "输入法已切换到\(input.name)。")
     }
 
-    /// 将当前设备的输出音量设为 50%，同时解除静音并确认系统实际值。
+    /// 开启时将输出音量设为 50% 并解除静音，退出时只设置输出静音开关。
     @MainActor
-    static func setVolumeToFiftyPercent() async -> StepResult {
+    static func setOutputVolume(muted: Bool) async -> StepResult {
         await Task.detached(priority: .userInitiated) {
-            applyOutputVolume()
+            applyOutputVolume(muted: muted)
         }.value
     }
 
@@ -154,15 +162,16 @@ enum SystemControls {
     }
 
     /// 在后台调用系统音量指令并收集输出，让菜单栏和设置窗口保持响应。
-    private static func applyOutputVolume() -> StepResult {
+    private static func applyOutputVolume(muted: Bool) -> StepResult {
+        let command = muted ? "set volume output muted true" : "set volume output volume 50 output muted false"
         let script = """
-            set volume output volume 50 output muted false
+            \(command)
             set audioSettings to get volume settings
             return (output volume of audioSettings as text) & ":" & (output muted of audioSettings as text)
             """
         let result: (status: Int32, reason: Process.TerminationReason, reply: String)
         do {
-            result = try executeAppleScript(script)
+            result = try executeAppleScript(script, timeout: .seconds(6))
         } catch {
             return StepResult(succeeded: false, message: "无法启动系统音量设置（\(error.localizedDescription)）。")
         }
@@ -173,6 +182,12 @@ enum SystemControls {
         }
 
         let fields = result.reply.split(separator: ":", omittingEmptySubsequences: false)
+        if muted {
+            guard fields.count == 2, fields[1] == "true" else {
+                return StepResult(succeeded: false, message: "系统未确认当前输出设备已静音，外接设备可能需要单独调节。")
+            }
+            return StepResult(succeeded: true, message: "当前声音输出已静音。")
+        }
         guard fields.count == 2, let volume = Int(fields[0]) else {
             return StepResult(succeeded: false, message: "当前输出设备未报告系统音量，可能需要通过设备调节。")
         }
