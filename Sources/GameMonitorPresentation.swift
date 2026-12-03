@@ -54,10 +54,10 @@ final class GameMonitorHUD {
         let panel = self.panel ?? makePanel()
         self.panel = panel
         var level: NSWindow.Level = atTop ? .floating : Self.lowerCornerLevel
-        // 全屏窗口盖住普通角标时只升一级，并保留系统弹出菜单的层级。
-        if let coveringWindowLayer, coveringWindowLayer >= level.rawValue,
-           coveringWindowLayer < NSWindow.Level.popUpMenu.rawValue - 1 {
-            level = NSWindow.Level(rawValue: coveringWindowLayer + 1)
+        // 独占全屏游戏可能高于系统菜单。角标跟随同屏游戏窗口升一级，并限制在系统允许的最高层。
+        if let coveringWindowLayer, coveringWindowLayer >= level.rawValue {
+            let maximum = Int(CGWindowLevelForKey(.maximumWindow))
+            level = NSWindow.Level(rawValue: min(coveringWindowLayer, maximum - 1) + 1)
         }
         if panel.level != level { panel.level = level }
         // 整体透明度为零时保留半透明底板原本的外观，避免在每次采样时重复设置窗口。
