@@ -63,6 +63,10 @@ final class GamePrepModel: ObservableObject {
     @Published private(set) var isRunning = false
     /// 游戏会话是否已开启，重启工具后仍能用下一次右键恢复原速度。
     @Published private(set) var isGameModeEnabled: Bool
+    /// 控制游戏模式是否接管触控板速度。升级前没有此偏好时沿用自动调速。
+    @Published private(set) var adjustsTrackpadSpeed: Bool
+    /// 游戏中手动切换调速失败时，在开关旁显示系统回读的错误。
+    @Published private(set) var trackpadSettingsError: String?
     /// 首次核对白名单后才允许执行，避免安装后第一次点击误退应用。
     @Published private(set) var hasConfigured: Bool
 
@@ -80,11 +84,14 @@ final class GamePrepModel: ObservableObject {
     private let resultKey = "gamePrepLastResult"
     /// 持久化独立的游戏模式开关，使手动调整准星或监控不影响下一次右键的方向。
     private let gameModeKey = "gamePrepModeEnabled"
+    /// 保存用户对触控板自动调速的选择，与游戏模式的会话状态独立。
+    private let adjustTrackpadKey = "gamePrepAdjustsTrackpadSpeed"
 
     /// 读取本机白名单及上次结果，等设置页打开后再刷新运行列表。
     init() {
         hasConfigured = defaults.bool(forKey: setupKey)
         isGameModeEnabled = defaults.bool(forKey: gameModeKey)
+        adjustsTrackpadSpeed = defaults.object(forKey: adjustTrackpadKey) as? Bool ?? true
         if let data = defaults.data(forKey: whitelistKey),
            let saved = try? JSONDecoder().decode([SavedApp].self, from: data) {
             whitelist = Self.sorted(saved.map(makeEntry))
@@ -160,10 +167,23 @@ final class GamePrepModel: ObservableObject {
         defaults.set(true, forKey: setupKey)
     }
 
+    /// 保存调速偏好。游戏中打开时从此刻备份原速并应用第 8 档，关闭时立即恢复备份。
+    func setAdjustsTrackpadSpeed(_ enabled: Bool) {
+        guard !isRunning, enabled != adjustsTrackpadSpeed else { return }
+        adjustsTrackpadSpeed = enabled
+        defaults.set(enabled, forKey: adjustTrackpadKey)
+        trackpadSettingsError = nil
+        if isGameModeEnabled {
+            let step = GameTrackpad.setGameMode(enabled)
+            if !step.succeeded && step.skipped != true { trackpadSettingsError = step.message }
+        }
+    }
+
     /// 串行切换系统设置并保存结果。开启前先标记会话，退出步骤结束后才清除标记。
     func setGameModeEnabled(_ enabled: Bool) async {
         guard hasConfigured, !isRunning, enabled != isGameModeEnabled else { return }
         isRunning = true
+        trackpadSettingsError = nil
         defer {
             isRunning = false
             refreshRunningApps()
@@ -175,6 +195,7 @@ final class GamePrepModel: ObservableObject {
             defaults.set(true, forKey: gameModeKey)
             completed = await enterGameMode()
         } else {
+            // 恢复依据实际备份，即使游戏中关闭调速时恢复失败，退出也会重试。
             let trackpad = GameTrackpad.setGameMode(false)
             let input = SystemControls.selectInput(.doubao)
             let volume = await SystemControls.setOutputVolume(muted: true)
@@ -190,7 +211,7 @@ final class GamePrepModel: ObservableObject {
 
     /// 保存原触控板速度，准备输入法、声音及外屏，完成应用清理后再打开 CrossOver。
     private func enterGameMode() async -> RunResult {
-        let trackpad = GameTrackpad.setGameMode(true)
+        let trackpad = adjustsTrackpadSpeed ? GameTrackpad.setGameMode(true) : .skipped("触控板自动调速已关闭。")
         let allowed = Set(whitelist.map(\.id))
         let targets = eligibleApplications().compactMap { app -> (id: String, name: String, app: NSRunningApplication)? in
             guard let id = app.bundleIdentifier, !allowed.contains(id) else { return nil }

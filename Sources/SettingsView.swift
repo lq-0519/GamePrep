@@ -31,6 +31,7 @@ struct SettingsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     launchAtLogin
+                    trackpadSettings
                     crosshairSettings
                     GameMonitorSettingsView(monitor: monitor)
                     if model.isRunning || model.result != nil {
@@ -96,6 +97,28 @@ struct SettingsView: View {
                     Text(errorMessage)
                         .foregroundStyle(.red)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(4)
+        }
+    }
+
+    /// 设置游戏期间的固定触控板速度；系统切换进行时暂时禁用开关，以免交错修改原速备份。
+    private var trackpadSettings: some View {
+        GroupBox("触控板") {
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle("游戏时使用第 8 档速度", isOn: Binding(
+                    get: { model.adjustsTrackpadSpeed },
+                    set: model.setAdjustsTrackpadSpeed
+                ))
+                .toggleStyle(.switch)
+                .disabled(model.isRunning)
+                Text("关闭游戏模式或此开关时，恢复调速前的速度。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if let error = model.trackpadSettingsError {
+                    Text(error).foregroundStyle(.red)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
