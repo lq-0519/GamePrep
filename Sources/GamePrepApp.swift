@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import Combine // 订阅会话状态，让角标和设置页同步更新。
 import SwiftUI
 
 /// 管理菜单栏交互和设置窗口，整个进程仅保留一个设置窗口实例。
@@ -17,6 +18,8 @@ final class GamePrepDelegate: NSObject, NSApplicationDelegate {
     private lazy var crosshair = GameCrosshair(displays: displays)
     /// 保持系统状态栏按钮存活，直到用户退出工具。
     private var statusItem: NSStatusItem?
+    /// 持有游戏会话的订阅，在启动和模式变更时按模型的实际状态刷新角标。
+    private var modeObservation: AnyCancellable? // 订阅的生命周期与菜单栏按钮一致。
     /// 复用设置窗口及其滚动位置，关闭窗口时保留窗口实例。
     private var settingsWindow: NSWindow?
     /// 最后一次右键所要求的状态，连续点击时按最新选择决定是否还需切换。
@@ -27,7 +30,7 @@ final class GamePrepDelegate: NSObject, NSApplicationDelegate {
     /// 安装菜单栏按钮和默认登录项，手动首次打开时显示设置。
     func applicationDidFinishLaunching(_ notification: Notification) {
         let shouldShowSetup = !model.hasConfigured && !launchedAtLogin
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength) // 按带角标的图像宽度为按钮分配空间。
         statusItem = item
         if let button = item.button {
             button.target = self
@@ -37,7 +40,9 @@ final class GamePrepDelegate: NSObject, NSApplicationDelegate {
         }
         wantsGameMode = model.isGameModeEnabled
         if wantsGameMode { crosshair.setEnabled(true) }
-        updateStatus()
+        modeObservation = model.$isGameModeEnabled.sink { [weak self] enabled in // 首次订阅会立即收到从偏好设置恢复的状态。
+            self?.updateStatus(isEnabled: enabled) // 直接使用发布的新值，避免在属性写入前读到旧状态。
+        } // 会话状态改变时同步更新角标，即使切换任务仍在执行。
 
         let center = NSWorkspace.shared.notificationCenter
         center.addObserver(self, selector: #selector(runningApplicationsChanged(_:)),
@@ -94,10 +99,10 @@ final class GamePrepDelegate: NSObject, NSApplicationDelegate {
                     await model.setGameModeEnabled(wantsGameMode)
                 }
                 modeTask = nil
-                updateStatus()
+                updateStatus(isEnabled: model.isGameModeEnabled) // 切换完成后恢复手柄，显示最终状态。
             }
         }
-        updateStatus()
+        updateStatus(isEnabled: model.isGameModeEnabled) // 立即显示沙漏，并保留当前会话状态的角标。
     }
 
     /// 更新设置页的进程列表，并让浮层丢弃已退出进程的帧率数据。
@@ -157,14 +162,13 @@ final class GamePrepDelegate: NSObject, NSApplicationDelegate {
         return event.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
     }
 
-    /// 用实心手柄表示已开启，切换期间显示沙漏。提示文字随下一次右键的动作一起更新。
-    private func updateStatus() {
+    /// 让角标和辅助功能描述反映当前会话状态，提示文字同时说明下一次右键的动作。
+    private func updateStatus(isEnabled: Bool) { // 切换期间传入模型已生效的状态。
         guard let button = statusItem?.button else { return }
         let action = wantsGameMode ? "关闭" : "开启"
-        let state = modeTask != nil ? "切换中" : (wantsGameMode ? "已开启" : "已关闭")
-        let symbol = modeTask != nil ? "hourglass" : (wantsGameMode ? "gamecontroller.fill" : "gamecontroller")
+        let state = (isEnabled ? "已开启" : "已关闭") + (modeTask != nil ? "（切换中）" : "") // 朗读和悬停提示包含角标状态及切换进度。
         let description = "游戏模式\(state) · 左键设置 · 右键\(action)"
-        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: description)
+        button.image = GameModeStatusIcon.image(isEnabled: isEnabled, isSwitching: modeTask != nil) // 使用相同的会话状态绘制角标。
         button.setAccessibilityLabel(description)
         button.toolTip = description
     }
