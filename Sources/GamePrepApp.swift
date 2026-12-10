@@ -80,14 +80,14 @@ final class GamePrepDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
-    /// 左键打开设置。右键立即切换两个浮层，再按最新目标串行执行开启或退出动作。
+    /// 根据菜单栏按钮 `sender` 的点击类型打开设置或切换游戏模式。打开设置时以指针所在屏幕为准。
     @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
-        guard NSApp.currentEvent?.type == .rightMouseUp else {
-            showSettings()
-            return
-        }
-        guard model.hasConfigured else {
-            showSettings()
+        guard NSApp.currentEvent?.type == .rightMouseUp, model.hasConfigured else {
+            // 菜单栏图标可出现在多块屏幕上，用全局指针位置区分点击来自哪块屏幕。
+            let pointer = NSEvent.mouseLocation
+            let screen = NSScreen.screens.first { NSMouseInRect(pointer, $0.frame, false) }
+                ?? sender.window?.screen
+            showSettings(on: screen)
             return
         }
         wantsGameMode.toggle()
@@ -125,8 +125,8 @@ final class GamePrepDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// 打开或唤回白名单及执行结果窗口。
-    private func showSettings() {
+    /// 打开或唤回设置窗口。`screen` 是点击菜单栏图标的屏幕，未指定时沿用窗口原有位置。
+    private func showSettings(on screen: NSScreen? = nil) {
         model.refreshRunningApps()
         loginItem.refreshStatus()
         let window: NSWindow
@@ -150,6 +150,14 @@ final class GamePrepDelegate: NSObject, NSApplicationDelegate {
             settingsWindow = window
         }
         if window.isMiniaturized { window.deminiaturize(nil) }
+        if let screen, !screen.frame.contains(window.frame) {
+            // 跨屏时保留窗口大小并居中。放不下时贴齐可用区域的左上边缘，保留标题栏的操作入口。
+            let visible = screen.visibleFrame
+            window.setFrameTopLeftPoint(NSPoint(
+                x: max(visible.minX, visible.midX - window.frame.width / 2),
+                y: min(visible.maxY, visible.midY + window.frame.height / 2)
+            ))
+        }
         // 菜单栏点击可能仍让其他应用保持活跃，打开设置时显式激活本应用，让窗口接收键盘输入。
         if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
         window.makeKeyAndOrderFront(nil)
