@@ -90,6 +90,8 @@ final class GamePrepModel: ObservableObject {
     @Published private(set) var chargesToFullInGameMode: Bool
     /// 充电上限调整或恢复失败时显示在设置开关旁的错误说明。
     @Published private(set) var batterySettingsError: String?
+    /// 控制游戏模式是否自动切换音频输出并调整系统音量。升级前没有此偏好时默认开启。
+    @Published private(set) var autoAdjustsAudio: Bool
     /// 首次核对白名单后才允许执行，避免安装后第一次点击误退应用。
     @Published private(set) var hasConfigured: Bool
 
@@ -119,6 +121,8 @@ final class GamePrepModel: ObservableObject {
     private let autoEnableCrosshairKey = "gamePrepAutoEnablesCrosshair"
     /// 保存用户对游戏模式充电至 100% 的选择。
     private let chargeToFullKey = "gamePrepChargesToFullInGameMode"
+    /// 保存用户对游戏模式自动调整音频的选择。
+    private let autoAdjustAudioKey = "gamePrepAutoAdjustsAudio"
     /// 预约下一次充电上限恢复的一次性定时器，没有待恢复记录时保持为 nil。
     private var batteryRestoreTimer: Timer?
     /// 监听系统唤醒通知，睡眠跨过零点后醒来时立即恢复充电上限。
@@ -135,6 +139,7 @@ final class GamePrepModel: ObservableObject {
         autoEnablesCrosshair = defaults.object(forKey: autoEnableCrosshairKey) as? Bool ?? true
         chargesToFullInGameMode = defaults.object(forKey: chargeToFullKey) as? Bool ?? true
         batterySettingsError = nil
+        autoAdjustsAudio = defaults.object(forKey: autoAdjustAudioKey) as? Bool ?? true
         if let data = defaults.data(forKey: whitelistKey),
            let saved = try? JSONDecoder().decode([SavedApp].self, from: data) {
             whitelist = Self.sorted(saved.map(makeEntry))
@@ -314,6 +319,14 @@ final class GamePrepModel: ObservableObject {
         recordBatteryResult(step)
     }
 
+    /// 保存游戏模式是否自动调整音频的偏好，下一次进入或退出游戏模式时按该选择执行。
+    /// - Parameter enabled: 是否在进入游戏模式时切换音频输出并调整音量、退出时静音。
+    func setAutoAdjustsAudio(_ enabled: Bool) {
+        guard !isRunning, enabled != autoAdjustsAudio else { return }
+        autoAdjustsAudio = enabled
+        defaults.set(enabled, forKey: autoAdjustAudioKey)
+    }
+
     /// 从磁盘选择一个进入游戏模式时自动打开的应用，保存后自动启用该功能。
     func chooseAutoLaunchApp() {
         guard !isRunning else { return }
@@ -371,7 +384,9 @@ final class GamePrepModel: ObservableObject {
             let input = autoSwitchesInput
                 ? SystemControls.selectInput(.doubao)
                 : .skipped("自动切换输入法已关闭。")
-            let volume = await SystemControls.setOutputVolume(muted: true)
+            let volume = autoAdjustsAudio
+                ? await SystemControls.setOutputVolume(muted: true)
+                : .skipped("自动调整音频已关闭。")
             completed = RunResult(finishedAt: Date(), closed: [], remaining: [], input: input, volume: volume,
                                   finder: nil, externalAudio: nil, externalDisplay: nil, autoLaunch: nil,
                                   didExitGameMode: true, trackpad: trackpad, battery: battery)
@@ -407,9 +422,11 @@ final class GamePrepModel: ObservableObject {
 
         // 清理应用和外屏准备可同时进行，退出确认仍按原来的等待上限处理。
         let deadline = ContinuousClock.now + .seconds(4)
-        let external = await prepareExternalDisplay()
+        let external = await prepareExternalDisplay(adjustsAudio: autoAdjustsAudio)
         let volume: StepResult
-        if external.audio?.succeeded == true, GameAudioOutput.currentDeviceHasAdjustableVolume() == false {
+        if !autoAdjustsAudio {
+            volume = .skipped("自动调整音频已关闭。")
+        } else if external.audio?.succeeded == true, GameAudioOutput.currentDeviceHasAdjustableVolume() == false {
             volume = .skipped("显示器音量由设备控制，跳过系统音量 50% 设置。")
         } else {
             volume = await SystemControls.setOutputVolume(muted: false)
@@ -462,21 +479,24 @@ final class GamePrepModel: ObservableObject {
         }
     }
 
-    /// 选定外接显示器后先切媒体输出，再设置显示档位。显示模式发生变化时重新确认 HDMI 路由。
-    private func prepareExternalDisplay() async -> (audio: StepResult?, display: StepResult) {
+    /// 选定外接显示器后先按开关决定是否切换媒体输出，再设置显示档位。显示模式发生变化时重新确认 HDMI 路由。
+    /// - Parameter adjustsAudio: 是否允许自动把默认媒体输出切到外接显示器对应的音频设备。
+    private func prepareExternalDisplay(adjustsAudio: Bool) async -> (audio: StepResult?, display: StepResult) {
         switch GameDisplay.selectExternal() {
         case .unavailable(let step):
             return (nil, step)
         case .selected(let display):
             var audio: StepResult
-            if let name = display.name {
+            if !adjustsAudio {
+                audio = .skipped("自动调整音频已关闭。")
+            } else if let name = display.name {
                 audio = await GameAudioOutput.selectExternalDisplay(named: name)
             } else {
                 audio = .skipped("无法用显示器名称唯一匹配声音输出，跳过声音切换。")
             }
 
             let resolution = await Task.detached(priority: .userInitiated) { display.setGameResolution() }.value
-            if resolution.didReconfigure, let name = display.name {
+            if resolution.didReconfigure, adjustsAudio, let name = display.name {
                 // HDMI 重新协商可能暂时移除音频设备，稍后重新匹配并确认当前路由。
                 try? await Task.sleep(for: .milliseconds(300))
                 audio = await GameAudioOutput.selectExternalDisplay(named: name)

@@ -33,6 +33,7 @@ struct SettingsView: View {
                     launchAtLogin
                     trackpadSettings
                     inputMethodSettings
+                    audioSettings
                     batterySettings
                     autoLaunchSettings
                     crosshairSettings
@@ -145,6 +146,25 @@ struct SettingsView: View {
                 if let error = model.inputSettingsError {
                     Text(error).foregroundStyle(.red)
                 }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(4)
+        }
+    }
+
+    /// 控制游戏模式是否自动切换音频输出、调整音量并在退出时静音。
+    private var audioSettings: some View {
+        GroupBox("音频") {
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle("游戏模式自动调整音频", isOn: Binding(
+                    get: { model.autoAdjustsAudio },
+                    set: model.setAutoAdjustsAudio
+                ))
+                .toggleStyle(.switch)
+                .disabled(model.isRunning)
+                Text("开启游戏模式时切换到外接显示器的音频输出并把系统音量调到 50%，退出时静音。关闭后不再自动修改音频输出和音量。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(4)
