@@ -38,11 +38,13 @@ struct RunResult: Codable {
     let didExitGameMode: Bool?
     /// 设置第 8 档或恢复原速度的实际结果，旧版记录缺省。
     let trackpad: StepResult?
+    /// 游戏模式期间临时调整和恢复充电上限的结果，旧版记录缺省。
+    let battery: StepResult?
 
     /// 持久化字段沿用旧键名，保证升级后仍能读取上次执行记录。
     private enum CodingKeys: String, CodingKey {
         case finishedAt, closed, remaining, input, volume, finder
-        case externalAudio, externalDisplay, didExitGameMode, trackpad
+        case externalAudio, externalDisplay, didExitGameMode, trackpad, battery
         case autoLaunch = "crossOver"
     }
 }
@@ -84,6 +86,10 @@ final class GamePrepModel: ObservableObject {
     @Published private(set) var autoLaunchApp: AppEntry?
     /// 控制进入游戏模式时是否自动显示准星。升级前没有此偏好时沿用自动显示。
     @Published private(set) var autoEnablesCrosshair: Bool
+    /// 控制游戏模式期间是否临时把系统充电上限提高到 100%。升级前没有此偏好时默认开启。
+    @Published private(set) var chargesToFullInGameMode: Bool
+    /// 充电上限调整或恢复失败时显示在设置开关旁的错误说明。
+    @Published private(set) var batterySettingsError: String?
     /// 首次核对白名单后才允许执行，避免安装后第一次点击误退应用。
     @Published private(set) var hasConfigured: Bool
 
@@ -111,6 +117,12 @@ final class GamePrepModel: ObservableObject {
     private let autoLaunchAppKey = "gamePrepAutoLaunchApp"
     /// 保存用户对进入游戏模式自动显示准星的选择。
     private let autoEnableCrosshairKey = "gamePrepAutoEnablesCrosshair"
+    /// 保存用户对游戏模式充电至 100% 的选择。
+    private let chargeToFullKey = "gamePrepChargesToFullInGameMode"
+    /// 定时检查充电上限快照是否已跨天，确保第二天自动恢复到系统设置值。
+    private var batteryRestoreTimer: Timer?
+    /// 监听跨天和系统唤醒通知，及时恢复过期的充电上限。
+    private var batteryObservers: [NSObjectProtocol] = []
 
     /// 读取本机白名单及上次结果，等设置页打开后再刷新运行列表。
     init() {
@@ -121,6 +133,8 @@ final class GamePrepModel: ObservableObject {
         autoLaunchEnabled = defaults.object(forKey: autoLaunchEnabledKey) as? Bool ?? true
         autoLaunchApp = nil
         autoEnablesCrosshair = defaults.object(forKey: autoEnableCrosshairKey) as? Bool ?? true
+        chargesToFullInGameMode = defaults.object(forKey: chargeToFullKey) as? Bool ?? true
+        batterySettingsError = nil
         if let data = defaults.data(forKey: whitelistKey),
            let saved = try? JSONDecoder().decode([SavedApp].self, from: data) {
             whitelist = Self.sorted(saved.map(makeEntry))
@@ -134,6 +148,46 @@ final class GamePrepModel: ObservableObject {
         } else {
             // 旧版本固定打开 CrossOver，首次升级后保留同样的默认行为。
             autoLaunchApp = makeEntry(SavedApp(id: Self.crossOverBundleID, name: "CrossOver", path: nil))
+        }
+        if let step = GameBattery.restoreIfNeeded(gameModeEnabled: isGameModeEnabled) {
+            recordBatteryResult(step)
+        }
+        startBatteryRestoreMonitor()
+    }
+
+    /// 启动跨天恢复检查：每分钟、系统跨天和唤醒时检查是否存在需要恢复的充电上限快照。
+    private func startBatteryRestoreMonitor() {
+        let timer = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.restoreBatteryLimitIfNeeded() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        batteryRestoreTimer = timer
+        let dayObserver = NotificationCenter.default.addObserver(
+            forName: .NSCalendarDayChanged, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.restoreBatteryLimitIfNeeded() }
+        }
+        let wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.restoreBatteryLimitIfNeeded() }
+        }
+        batteryObservers = [dayObserver, wakeObserver]
+    }
+
+    /// 检查并执行到期的充电上限恢复；第二天即使游戏模式仍开启，也会恢复到进入前的系统上限。
+    private func restoreBatteryLimitIfNeeded() {
+        guard let step = GameBattery.restoreIfNeeded(gameModeEnabled: isGameModeEnabled) else { return }
+        recordBatteryResult(step)
+    }
+
+    /// 记录充电上限操作结果，失败时把系统错误显示在设置开关下方。
+    /// - Parameter step: 本次充电上限操作的结果。
+    private func recordBatteryResult(_ step: StepResult) {
+        if step.succeeded || step.skipped == true {
+            batterySettingsError = nil
+        } else {
+            batterySettingsError = step.message
         }
     }
 
@@ -241,6 +295,17 @@ final class GamePrepModel: ObservableObject {
         defaults.set(enabled, forKey: autoEnableCrosshairKey)
     }
 
+    /// 切换游戏模式充电至 100% 开关；游戏中修改时立即调整或恢复当前系统充电上限。
+    /// - Parameter enabled: 是否在游戏模式期间临时把充电上限提高到 100%。
+    func setChargesToFullInGameMode(_ enabled: Bool) {
+        guard !isRunning, enabled != chargesToFullInGameMode else { return }
+        chargesToFullInGameMode = enabled
+        defaults.set(enabled, forKey: chargeToFullKey)
+        guard isGameModeEnabled else { return }
+        let step = enabled ? GameBattery.enterGameMode() : GameBattery.exitGameMode()
+        recordBatteryResult(step)
+    }
+
     /// 从磁盘选择一个进入游戏模式时自动打开的应用，保存后自动启用该功能。
     func chooseAutoLaunchApp() {
         guard !isRunning else { return }
@@ -293,13 +358,15 @@ final class GamePrepModel: ObservableObject {
         } else {
             // 恢复依据实际备份，即使游戏中关闭调速时恢复失败，退出也会重试。
             let trackpad = GameTrackpad.setGameMode(false)
+            let battery = GameBattery.exitGameMode()
+            recordBatteryResult(battery)
             let input = autoSwitchesInput
                 ? SystemControls.selectInput(.doubao)
                 : .skipped("自动切换输入法已关闭。")
             let volume = await SystemControls.setOutputVolume(muted: true)
             completed = RunResult(finishedAt: Date(), closed: [], remaining: [], input: input, volume: volume,
                                   finder: nil, externalAudio: nil, externalDisplay: nil, autoLaunch: nil,
-                                  didExitGameMode: true, trackpad: trackpad)
+                                  didExitGameMode: true, trackpad: trackpad, battery: battery)
             isGameModeEnabled = false
             defaults.set(false, forKey: gameModeKey)
         }
@@ -310,6 +377,10 @@ final class GamePrepModel: ObservableObject {
     /// 保存原触控板速度，准备输入法、声音及外屏，完成应用清理后再打开所选应用。
     private func enterGameMode() async -> RunResult {
         let trackpad = adjustsTrackpadSpeed ? GameTrackpad.setGameMode(true) : .skipped("触控板自动调速已关闭。")
+        let battery = chargesToFullInGameMode
+            ? GameBattery.enterGameMode()
+            : .skipped("游戏模式充电至 100% 已关闭。")
+        recordBatteryResult(battery)
         let allowed = Set(whitelist.map(\.id))
         let targets = eligibleApplications().compactMap { app -> (id: String, name: String, app: NSRunningApplication)? in
             guard let id = app.bundleIdentifier, !allowed.contains(id) else { return nil }
@@ -362,7 +433,8 @@ final class GamePrepModel: ObservableObject {
             externalDisplay: external.display,
             autoLaunch: autoLaunch,
             didExitGameMode: false,
-            trackpad: trackpad
+            trackpad: trackpad,
+            battery: battery
         )
     }
 

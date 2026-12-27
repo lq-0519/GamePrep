@@ -33,6 +33,7 @@ struct SettingsView: View {
                     launchAtLogin
                     trackpadSettings
                     inputMethodSettings
+                    batterySettings
                     autoLaunchSettings
                     crosshairSettings
                     GameMonitorSettingsView(monitor: monitor)
@@ -142,6 +143,28 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 if let error = model.inputSettingsError {
+                    Text(error).foregroundStyle(.red)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(4)
+        }
+    }
+
+    /// 控制游戏模式期间是否临时把系统充电上限提高到 100%，退出游戏模式或跨天后恢复原值。
+    private var batterySettings: some View {
+        GroupBox("电池") {
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle("游戏模式充电至 100%", isOn: Binding(
+                    get: { model.chargesToFullInGameMode },
+                    set: model.setChargesToFullInGameMode
+                ))
+                .toggleStyle(.switch)
+                .disabled(model.isRunning)
+                Text("开启游戏模式时把系统充电上限临时调整为 100%，退出游戏模式立即恢复；到第二天即使游戏模式仍开启，也会恢复到进入前的系统上限。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if let error = model.batterySettingsError {
                     Text(error).foregroundStyle(.red)
                 }
             }
@@ -303,6 +326,7 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
 
                     if let trackpad = result.trackpad { stepRow(trackpad) }
+                    if let battery = result.battery { stepRow(battery) }
                     stepRow(result.input)
                     if let audio = result.externalAudio { stepRow(audio) }
                     if let display = result.externalDisplay { stepRow(display) }
