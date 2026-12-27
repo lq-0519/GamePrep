@@ -1,4 +1,5 @@
 import CoreFoundation
+import Darwin
 import Foundation
 
 /// 读取指定游戏进程的 Metal 呈现帧率，采集进程的启停由游戏监测会话管理。
@@ -52,11 +53,19 @@ final class GameFPSMonitor {
         self.output = output
         self.onReading = onReading
         output.readabilityHandler = { [weak self] handle in
-            guard let chunk = try? handle.read(upToCount: 64 * 1024), !chunk.isEmpty else {
+            // FileHandle 的 read(upToCount:) 会等攒满 64KB 才返回，导致 1 秒采样被拖成十几秒一批。
+            // 直接读取管道当前可用的字节，保证每次采样都能及时交给解析器。
+            var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+            var count = 0
+            repeat {
+                count = read(handle.fileDescriptor, &buffer, buffer.count)
+            } while count < 0 && errno == EINTR
+            guard count > 0 else {
                 handle.readabilityHandler = nil
                 DispatchQueue.main.async { self?.finish(readerID: readerID) }
                 return
             }
+            let chunk = Data(buffer.prefix(count))
             DispatchQueue.main.async {
                 self?.receive(chunk, pid: pid, readerID: readerID)
             }
