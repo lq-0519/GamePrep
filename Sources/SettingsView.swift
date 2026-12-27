@@ -187,6 +187,15 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 10) {
                 Toggle("显示屏幕准星", isOn: Binding(get: { crosshair.isEnabled }, set: crosshair.setEnabled))
                     .toggleStyle(.switch)
+                Toggle("游戏模式自动显示准星", isOn: Binding(
+                    get: { model.autoEnablesCrosshair },
+                    set: { enabled in
+                        model.setAutoEnablesCrosshair(enabled)
+                        if model.isGameModeEnabled { crosshair.setEnabled(enabled) }
+                    }
+                ))
+                .toggleStyle(.switch)
+                .disabled(model.isRunning)
                 HStack(spacing: 8) {
                     ColorPicker("颜色", selection: Binding(
                         get: { Color(nsColor: crosshair.color) },
@@ -198,7 +207,7 @@ struct SettingsView: View {
                     Button("蓝色") { crosshair.setColor(.blue) }
                     Button("绿色") { crosshair.setColor(.green) }
                 }
-                Text("准星随游戏模式开启和关闭，也可以在这里单独切换。")
+                Text("开启「游戏模式自动显示准星」后，准星会随游戏模式自动显示和收起；也可以在这里单独切换。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

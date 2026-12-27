@@ -39,7 +39,7 @@ final class GamePrepDelegate: NSObject, NSApplicationDelegate {
             button.setAccessibilityLabel("游戏模式")
         }
         wantsGameMode = model.isGameModeEnabled
-        if wantsGameMode { crosshair.setEnabled(true) }
+        if wantsGameMode && model.autoEnablesCrosshair { crosshair.setEnabled(true) }
         modeObservation = model.$isGameModeEnabled.sink { [weak self] enabled in // 首次订阅会立即收到从偏好设置恢复的状态。
             self?.updateStatus(isEnabled: enabled) // 直接使用发布的新值，避免在属性写入前读到旧状态。
         } // 会话状态改变时同步更新角标，即使切换任务仍在执行。
@@ -91,7 +91,10 @@ final class GamePrepDelegate: NSObject, NSApplicationDelegate {
             return
         }
         wantsGameMode.toggle()
-        crosshair.setEnabled(wantsGameMode)
+        // 关闭游戏模式时始终收起准星；开启时仅在自动显示开关打开时自动显示。
+        if !wantsGameMode || model.autoEnablesCrosshair {
+            crosshair.setEnabled(wantsGameMode)
+        }
         monitor.isEnabled = wantsGameMode
         if modeTask == nil {
             modeTask = Task { @MainActor in

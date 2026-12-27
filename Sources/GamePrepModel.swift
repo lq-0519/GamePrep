@@ -82,6 +82,8 @@ final class GamePrepModel: ObservableObject {
     @Published private(set) var autoLaunchEnabled: Bool
     /// 进入游戏模式时自动打开的应用。未选择时为 nil。
     @Published private(set) var autoLaunchApp: AppEntry?
+    /// 控制进入游戏模式时是否自动显示准星。升级前没有此偏好时沿用自动显示。
+    @Published private(set) var autoEnablesCrosshair: Bool
     /// 首次核对白名单后才允许执行，避免安装后第一次点击误退应用。
     @Published private(set) var hasConfigured: Bool
 
@@ -107,6 +109,8 @@ final class GamePrepModel: ObservableObject {
     private let autoLaunchEnabledKey = "gamePrepAutoLaunchEnabled"
     /// 保存用户选择的自动打开应用信息。
     private let autoLaunchAppKey = "gamePrepAutoLaunchApp"
+    /// 保存用户对进入游戏模式自动显示准星的选择。
+    private let autoEnableCrosshairKey = "gamePrepAutoEnablesCrosshair"
 
     /// 读取本机白名单及上次结果，等设置页打开后再刷新运行列表。
     init() {
@@ -116,6 +120,7 @@ final class GamePrepModel: ObservableObject {
         autoSwitchesInput = defaults.object(forKey: autoSwitchInputKey) as? Bool ?? true
         autoLaunchEnabled = defaults.object(forKey: autoLaunchEnabledKey) as? Bool ?? true
         autoLaunchApp = nil
+        autoEnablesCrosshair = defaults.object(forKey: autoEnableCrosshairKey) as? Bool ?? true
         if let data = defaults.data(forKey: whitelistKey),
            let saved = try? JSONDecoder().decode([SavedApp].self, from: data) {
             whitelist = Self.sorted(saved.map(makeEntry))
@@ -227,6 +232,13 @@ final class GamePrepModel: ObservableObject {
         guard !isRunning, enabled != autoLaunchEnabled else { return }
         autoLaunchEnabled = enabled
         defaults.set(enabled, forKey: autoLaunchEnabledKey)
+    }
+
+    /// 保存进入游戏模式时是否自动显示准星的偏好，是否立即显示由设置页结合当前会话处理。
+    func setAutoEnablesCrosshair(_ enabled: Bool) {
+        guard !isRunning, enabled != autoEnablesCrosshair else { return }
+        autoEnablesCrosshair = enabled
+        defaults.set(enabled, forKey: autoEnableCrosshairKey)
     }
 
     /// 从磁盘选择一个进入游戏模式时自动打开的应用，保存后自动启用该功能。
