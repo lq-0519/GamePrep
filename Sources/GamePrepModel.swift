@@ -32,12 +32,19 @@ struct RunResult: Codable {
     let externalAudio: StepResult?
     /// 外屏检测及 2560 × 1440 HiDPI 切换的结果，旧版记录中没有这一项。
     let externalDisplay: StepResult?
-    /// 打开或唤回 CrossOver 的结果，旧版记录中没有这一项。
-    let crossOver: StepResult?
+    /// 打开或唤回自动启动应用的结果，旧版记录沿用 crossOver 键。
+    let autoLaunch: StepResult?
     /// 本次是否为关闭操作。旧版记录缺省，按开启游戏模式展示。
     let didExitGameMode: Bool?
     /// 设置第 8 档或恢复原速度的实际结果，旧版记录缺省。
     let trackpad: StepResult?
+
+    /// 持久化字段沿用旧键名，保证升级后仍能读取上次执行记录。
+    private enum CodingKeys: String, CodingKey {
+        case finishedAt, closed, remaining, input, volume, finder
+        case externalAudio, externalDisplay, didExitGameMode, trackpad
+        case autoLaunch = "crossOver"
+    }
 }
 
 /// 协调白名单、当前运行应用和游戏模式。所有工作区访问都在主线程进行。
@@ -67,6 +74,14 @@ final class GamePrepModel: ObservableObject {
     @Published private(set) var adjustsTrackpadSpeed: Bool
     /// 游戏中手动切换调速失败时，在开关旁显示系统回读的错误。
     @Published private(set) var trackpadSettingsError: String?
+    /// 控制游戏模式是否自动在 ABC 与豆包输入法之间切换。升级前没有此偏好时沿用自动切换。
+    @Published private(set) var autoSwitchesInput: Bool
+    /// 游戏中手动切换输入法开关失败时，在开关旁显示系统回读的错误。
+    @Published private(set) var inputSettingsError: String?
+    /// 控制进入游戏模式时是否自动打开所选应用。升级前没有此偏好时沿用自动打开。
+    @Published private(set) var autoLaunchEnabled: Bool
+    /// 进入游戏模式时自动打开的应用。未选择时为 nil。
+    @Published private(set) var autoLaunchApp: AppEntry?
     /// 首次核对白名单后才允许执行，避免安装后第一次点击误退应用。
     @Published private(set) var hasConfigured: Bool
 
@@ -74,7 +89,7 @@ final class GamePrepModel: ObservableObject {
     private let defaults = UserDefaults.standard
     /// 提供运行应用列表、应用定位及图标的 macOS 工作区。
     private let workspace = NSWorkspace.shared
-    /// 用同一个应用标识保护运行中的 CrossOver，并定位要打开的启动器。
+    /// 旧版本固定的自动启动应用标识，作为升级后的默认选择。
     private static let crossOverBundleID = "com.codeweavers.CrossOver"
     /// 白名单记录数组对应的偏好设置键。
     private let whitelistKey = "gamePrepWhitelist"
@@ -86,18 +101,34 @@ final class GamePrepModel: ObservableObject {
     private let gameModeKey = "gamePrepModeEnabled"
     /// 保存用户对触控板自动调速的选择，与游戏模式的会话状态独立。
     private let adjustTrackpadKey = "gamePrepAdjustsTrackpadSpeed"
+    /// 保存用户对自动切换输入法的选择。
+    private let autoSwitchInputKey = "gamePrepAutoSwitchesInput"
+    /// 保存用户对进入游戏模式自动打开应用的选择。
+    private let autoLaunchEnabledKey = "gamePrepAutoLaunchEnabled"
+    /// 保存用户选择的自动打开应用信息。
+    private let autoLaunchAppKey = "gamePrepAutoLaunchApp"
 
     /// 读取本机白名单及上次结果，等设置页打开后再刷新运行列表。
     init() {
         hasConfigured = defaults.bool(forKey: setupKey)
         isGameModeEnabled = defaults.bool(forKey: gameModeKey)
         adjustsTrackpadSpeed = defaults.object(forKey: adjustTrackpadKey) as? Bool ?? true
+        autoSwitchesInput = defaults.object(forKey: autoSwitchInputKey) as? Bool ?? true
+        autoLaunchEnabled = defaults.object(forKey: autoLaunchEnabledKey) as? Bool ?? true
+        autoLaunchApp = nil
         if let data = defaults.data(forKey: whitelistKey),
            let saved = try? JSONDecoder().decode([SavedApp].self, from: data) {
             whitelist = Self.sorted(saved.map(makeEntry))
         }
         if let data = defaults.data(forKey: resultKey) {
             result = try? JSONDecoder().decode(RunResult.self, from: data)
+        }
+        if let data = defaults.data(forKey: autoLaunchAppKey),
+           let saved = try? JSONDecoder().decode(SavedApp.self, from: data) {
+            autoLaunchApp = makeEntry(saved)
+        } else {
+            // 旧版本固定打开 CrossOver，首次升级后保留同样的默认行为。
+            autoLaunchApp = makeEntry(SavedApp(id: Self.crossOverBundleID, name: "CrossOver", path: nil))
         }
     }
 
@@ -179,6 +210,59 @@ final class GamePrepModel: ObservableObject {
         }
     }
 
+    /// 保存输入法自动切换偏好。游戏中打开时立即切到 ABC，关闭时立即切回豆包。
+    func setAutoSwitchesInput(_ enabled: Bool) {
+        guard !isRunning, enabled != autoSwitchesInput else { return }
+        autoSwitchesInput = enabled
+        defaults.set(enabled, forKey: autoSwitchInputKey)
+        inputSettingsError = nil
+        if isGameModeEnabled {
+            let step = SystemControls.selectInput(enabled ? .abc : .doubao)
+            if !step.succeeded && step.skipped != true { inputSettingsError = step.message }
+        }
+    }
+
+    /// 保存进入游戏模式时是否自动打开所选应用的偏好。
+    func setAutoLaunchEnabled(_ enabled: Bool) {
+        guard !isRunning, enabled != autoLaunchEnabled else { return }
+        autoLaunchEnabled = enabled
+        defaults.set(enabled, forKey: autoLaunchEnabledKey)
+    }
+
+    /// 从磁盘选择一个进入游戏模式时自动打开的应用，保存后自动启用该功能。
+    func chooseAutoLaunchApp() {
+        guard !isRunning else { return }
+        let panel = NSOpenPanel()
+        panel.title = "选择自动打开的应用"
+        panel.prompt = "选择"
+        panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        guard panel.runModal() == .OK, let url = panel.url, !isRunning else { return }
+
+        guard let bundle = Bundle(url: url), let id = bundle.bundleIdentifier, !id.isEmpty else {
+            let alert = NSAlert()
+            alert.messageText = "无法选择该应用"
+            alert.informativeText = "无法读取应用标识：\(url.deletingPathExtension().lastPathComponent)"
+            alert.runModal()
+            return
+        }
+        let name = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+            ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String)
+            ?? url.deletingPathExtension().lastPathComponent
+        let entry = AppEntry(id: id, name: name, icon: workspace.icon(forFile: url.path), path: url.path)
+        autoLaunchApp = entry
+        if let data = try? JSONEncoder().encode(SavedApp(id: entry.id, name: entry.name, path: entry.path)) {
+            defaults.set(data, forKey: autoLaunchAppKey)
+        }
+        if !autoLaunchEnabled {
+            autoLaunchEnabled = true
+            defaults.set(true, forKey: autoLaunchEnabledKey)
+        }
+    }
+
     /// 串行切换系统设置并保存结果。开启前先标记会话，退出步骤结束后才清除标记。
     func setGameModeEnabled(_ enabled: Bool) async {
         guard hasConfigured, !isRunning, enabled != isGameModeEnabled else { return }
@@ -197,10 +281,12 @@ final class GamePrepModel: ObservableObject {
         } else {
             // 恢复依据实际备份，即使游戏中关闭调速时恢复失败，退出也会重试。
             let trackpad = GameTrackpad.setGameMode(false)
-            let input = SystemControls.selectInput(.doubao)
+            let input = autoSwitchesInput
+                ? SystemControls.selectInput(.doubao)
+                : .skipped("自动切换输入法已关闭。")
             let volume = await SystemControls.setOutputVolume(muted: true)
             completed = RunResult(finishedAt: Date(), closed: [], remaining: [], input: input, volume: volume,
-                                  finder: nil, externalAudio: nil, externalDisplay: nil, crossOver: nil,
+                                  finder: nil, externalAudio: nil, externalDisplay: nil, autoLaunch: nil,
                                   didExitGameMode: true, trackpad: trackpad)
             isGameModeEnabled = false
             defaults.set(false, forKey: gameModeKey)
@@ -209,7 +295,7 @@ final class GamePrepModel: ObservableObject {
         if let data = try? JSONEncoder().encode(completed) { defaults.set(data, forKey: resultKey) }
     }
 
-    /// 保存原触控板速度，准备输入法、声音及外屏，完成应用清理后再打开 CrossOver。
+    /// 保存原触控板速度，准备输入法、声音及外屏，完成应用清理后再打开所选应用。
     private func enterGameMode() async -> RunResult {
         let trackpad = adjustsTrackpadSpeed ? GameTrackpad.setGameMode(true) : .skipped("触控板自动调速已关闭。")
         let allowed = Set(whitelist.map(\.id))
@@ -222,7 +308,9 @@ final class GamePrepModel: ObservableObject {
             _ = target.app.terminate()
         }
 
-        let input = SystemControls.selectInput(.abc)
+        let input = autoSwitchesInput
+            ? SystemControls.selectInput(.abc)
+            : .skipped("自动切换输入法已关闭。")
         async let finder = SystemControls.closeFinderWindows()
 
         // 清理应用和外屏准备可同时进行，退出确认仍按原来的等待上限处理。
@@ -250,7 +338,7 @@ final class GamePrepModel: ObservableObject {
             }
         }
         let finderResult = await finder
-        let crossOver = await openCrossOver()
+        let autoLaunch = await openAutoLaunchApp()
         return RunResult(
             finishedAt: Date(),
             closed: closed.sorted { $0.localizedStandardCompare($1) == .orderedAscending },
@@ -260,21 +348,22 @@ final class GamePrepModel: ObservableObject {
             finder: finderResult,
             externalAudio: external.audio,
             externalDisplay: external.display,
-            crossOver: crossOver,
+            autoLaunch: autoLaunch,
             didExitGameMode: false,
             trackpad: trackpad
         )
     }
 
-    /// 仅选可清理的普通应用，设置预览和执行过程都避开 CrossOver、Finder 及系统桌面组件。
+    /// 仅选可清理的普通应用，设置预览和执行过程都避开当前自动打开的应用、Finder 及系统桌面组件。
     private func eligibleApplications() -> [NSRunningApplication] {
-        workspace.runningApplications.filter { app in
+        let protectedID = autoLaunchEnabled ? autoLaunchApp?.id : nil
+        return workspace.runningApplications.filter { app in
             guard app.activationPolicy == .regular,
                   !app.isTerminated,
                   app.processIdentifier != NSRunningApplication.current.processIdentifier,
                   let id = app.bundleIdentifier, !id.isEmpty,
                   id != "com.apple.finder",
-                  id != Self.crossOverBundleID,
+                  protectedID != id,
                   let url = app.bundleURL else { return false }
             return !url.path.hasPrefix("/System/Library/")
         }
@@ -303,21 +392,24 @@ final class GamePrepModel: ObservableObject {
         }
     }
 
-    /// 通过系统工作区打开 CrossOver。已运行时使用现有应用包并唤回当前实例。
-    private func openCrossOver() async -> StepResult {
-        let running = NSRunningApplication.runningApplications(withBundleIdentifier: Self.crossOverBundleID)
+    /// 通过系统工作区打开设置中选择的应用。已运行时使用现有应用包并唤回当前实例。
+    private func openAutoLaunchApp() async -> StepResult {
+        guard autoLaunchEnabled else { return .skipped("自动打开应用已关闭。") }
+        guard let target = autoLaunchApp else { return .skipped("未选择自动打开的应用。") }
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: target.id)
         guard let url = running.first(where: { !$0.isTerminated })?.bundleURL
-                ?? workspace.urlForApplication(withBundleIdentifier: Self.crossOverBundleID) else {
-            return StepResult(succeeded: false, message: "未找到已安装的 CrossOver。")
+                ?? workspace.urlForApplication(withBundleIdentifier: target.id)
+                ?? target.path.map({ URL(fileURLWithPath: $0) }) else {
+            return StepResult(succeeded: false, message: "未找到已安装的 \(target.name)。")
         }
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
         configuration.createsNewApplicationInstance = false
         do {
             _ = try await workspace.openApplication(at: url, configuration: configuration)
-            return StepResult(succeeded: true, message: "CrossOver 已打开。")
+            return StepResult(succeeded: true, message: "\(target.name) 已打开。")
         } catch {
-            return StepResult(succeeded: false, message: "无法打开 CrossOver（\(error.localizedDescription)）。")
+            return StepResult(succeeded: false, message: "无法打开 \(target.name)（\(error.localizedDescription)）。")
         }
     }
 

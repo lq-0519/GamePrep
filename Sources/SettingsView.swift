@@ -32,6 +32,8 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 20) {
                     launchAtLogin
                     trackpadSettings
+                    inputMethodSettings
+                    autoLaunchSettings
                     crosshairSettings
                     GameMonitorSettingsView(monitor: monitor)
                     if model.isRunning || model.result != nil {
@@ -120,6 +122,59 @@ struct SettingsView: View {
                 if let error = model.trackpadSettingsError {
                     Text(error).foregroundStyle(.red)
                 }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(4)
+        }
+    }
+
+    /// 控制游戏模式是否自动在 ABC 与豆包输入法之间切换；游戏中修改会立即生效。
+    private var inputMethodSettings: some View {
+        GroupBox("输入法") {
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle("游戏模式自动切换输入法", isOn: Binding(
+                    get: { model.autoSwitchesInput },
+                    set: model.setAutoSwitchesInput
+                ))
+                .toggleStyle(.switch)
+                .disabled(model.isRunning)
+                Text("开启游戏模式时切到 ABC，关闭时切回豆包。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if let error = model.inputSettingsError {
+                    Text(error).foregroundStyle(.red)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(4)
+        }
+    }
+
+    /// 选择进入游戏模式时自动打开的应用，默认沿用 CrossOver。
+    private var autoLaunchSettings: some View {
+        GroupBox("自动打开应用") {
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle("进入游戏模式时自动打开", isOn: Binding(
+                    get: { model.autoLaunchEnabled },
+                    set: model.setAutoLaunchEnabled
+                ))
+                .toggleStyle(.switch)
+                .disabled(model.isRunning)
+                HStack {
+                    if let app = model.autoLaunchApp {
+                        appLabel(app)
+                    } else {
+                        Text("未选择应用")
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("选择应用…") { model.chooseAutoLaunchApp() }
+                        .controlSize(.small)
+                        .disabled(model.isRunning)
+                }
+                Text("应用已运行时将唤回到前台，且不会出现在退出列表中。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(4)
@@ -221,7 +276,7 @@ struct SettingsView: View {
         }
     }
 
-    /// 在同一位置显示执行进度，以及外屏、系统设置和 CrossOver 的各项结果。
+    /// 在同一位置显示执行进度，以及外屏、系统设置和自动打开应用的各项结果。
     private var executionResult: some View {
         GroupBox("上次执行结果") {
             VStack(alignment: .leading, spacing: 9) {
@@ -244,7 +299,7 @@ struct SettingsView: View {
                     if let display = result.externalDisplay { stepRow(display) }
                     stepRow(result.volume)
                     if let finder = result.finder { stepRow(finder) }
-                    if let crossOver = result.crossOver { stepRow(crossOver) }
+                    if let autoLaunch = result.autoLaunch { stepRow(autoLaunch) }
 
                     if result.didExitGameMode != true && result.closed.isEmpty && result.remaining.isEmpty {
                         Text("本次没有需要退出的应用。")
