@@ -90,6 +90,17 @@ enum GameBattery {
         return restore(snapshot)
     }
 
+    /// 计算下一次需要恢复的时间，仅在存在待恢复快照时供一次性定时器预约，避免常驻轮询。
+    /// - Parameter now: 用于判断预约时间是否已经过去的当前时间。
+    /// - Returns: 下一次本地零点；没有待恢复记录时为 nil，恢复时间已过时返回五分钟后的重试时间。
+    static func nextRestoreDate(now: Date = Date()) -> Date? {
+        guard let snapshot = loadSnapshot() else { return nil }
+        let dayStart = Calendar.current.startOfDay(for: snapshot.activatedAt)
+        guard let nextDayStart = Calendar.current.date(byAdding: .day, value: 1, to: dayStart) else { return nil }
+        if nextDayStart > now { return nextDayStart }
+        return now.addingTimeInterval(300)
+    }
+
     /// 把充电上限恢复为快照中的原值；恢复成功后清除快照，用户手动修改过时保留用户设置并清理记录。
     /// - Parameter snapshot: 进入游戏模式前保存的原始充电上限快照。
     /// - Returns: 恢复、跳过或失败的结果说明。

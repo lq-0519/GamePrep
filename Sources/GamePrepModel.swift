@@ -119,10 +119,10 @@ final class GamePrepModel: ObservableObject {
     private let autoEnableCrosshairKey = "gamePrepAutoEnablesCrosshair"
     /// 保存用户对游戏模式充电至 100% 的选择。
     private let chargeToFullKey = "gamePrepChargesToFullInGameMode"
-    /// 定时检查充电上限快照是否已跨天，确保第二天自动恢复到系统设置值。
+    /// 预约下一次充电上限恢复的一次性定时器，没有待恢复记录时保持为 nil。
     private var batteryRestoreTimer: Timer?
-    /// 监听跨天和系统唤醒通知，及时恢复过期的充电上限。
-    private var batteryObservers: [NSObjectProtocol] = []
+    /// 监听系统唤醒通知，睡眠跨过零点后醒来时立即恢复充电上限。
+    private var batteryWakeObserver: NSObjectProtocol?
 
     /// 读取本机白名单及上次结果，等设置页打开后再刷新运行列表。
     init() {
@@ -152,33 +152,40 @@ final class GamePrepModel: ObservableObject {
         if let step = GameBattery.restoreIfNeeded(gameModeEnabled: isGameModeEnabled) {
             recordBatteryResult(step)
         }
-        startBatteryRestoreMonitor()
+        startBatteryWakeMonitor()
+        scheduleBatteryRestoreTimer()
     }
 
-    /// 启动跨天恢复检查：每分钟、系统跨天和唤醒时检查是否存在需要恢复的充电上限快照。
-    private func startBatteryRestoreMonitor() {
-        let timer = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.restoreBatteryLimitIfNeeded() }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        batteryRestoreTimer = timer
-        let dayObserver = NotificationCenter.default.addObserver(
-            forName: .NSCalendarDayChanged, object: nil, queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in self?.restoreBatteryLimitIfNeeded() }
-        }
-        let wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+    /// 注册系统唤醒通知，睡眠跨过零点后醒来时立即检查并恢复充电上限。
+    private func startBatteryWakeMonitor() {
+        batteryWakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor in self?.restoreBatteryLimitIfNeeded() }
         }
-        batteryObservers = [dayObserver, wakeObserver]
+    }
+
+    /// 仅在存在待恢复快照时预约下一次恢复的一次性定时器，平时不保留周期性定时器。
+    private func scheduleBatteryRestoreTimer() {
+        batteryRestoreTimer?.invalidate()
+        batteryRestoreTimer = nil
+        guard let deadline = GameBattery.nextRestoreDate() else { return }
+        // 退出游戏模式后恢复失败时尽快重试，正常跨天恢复则精确预约到本地零点。
+        let fireDate = (!isGameModeEnabled && deadline > Date()) ? Date().addingTimeInterval(300) : deadline
+        let timer = Timer(fire: fireDate, interval: 0, repeats: false) { [weak self] _ in
+            Task { @MainActor in self?.restoreBatteryLimitIfNeeded() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        batteryRestoreTimer = timer
     }
 
     /// 检查并执行到期的充电上限恢复；第二天即使游戏模式仍开启，也会恢复到进入前的系统上限。
     private func restoreBatteryLimitIfNeeded() {
-        guard let step = GameBattery.restoreIfNeeded(gameModeEnabled: isGameModeEnabled) else { return }
-        recordBatteryResult(step)
+        if let step = GameBattery.restoreIfNeeded(gameModeEnabled: isGameModeEnabled) {
+            recordBatteryResult(step)
+        } else {
+            scheduleBatteryRestoreTimer()
+        }
     }
 
     /// 记录充电上限操作结果，失败时把系统错误显示在设置开关下方。
@@ -189,6 +196,7 @@ final class GamePrepModel: ObservableObject {
         } else {
             batterySettingsError = step.message
         }
+        scheduleBatteryRestoreTimer()
     }
 
     /// 从系统获得最新应用列表。相同应用标识在设置中只显示一行。
@@ -372,6 +380,7 @@ final class GamePrepModel: ObservableObject {
         }
         result = completed
         if let data = try? JSONEncoder().encode(completed) { defaults.set(data, forKey: resultKey) }
+        scheduleBatteryRestoreTimer()
     }
 
     /// 保存原触控板速度，准备输入法、声音及外屏，完成应用清理后再打开所选应用。
