@@ -215,7 +215,8 @@ struct GameMonitorSettingsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(4)
         } label: {
-            Text("游戏监控")
+            Label("游戏监控", systemImage: "chart.bar")
+                .font(.callout.weight(.semibold))
         }
     }
 
