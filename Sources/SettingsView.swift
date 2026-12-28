@@ -36,6 +36,7 @@ struct SettingsView: View {
                     audioSettings
                     batterySettings
                     autoLaunchSettings
+                    windowSettings
                     crosshairSettings
                     GameMonitorSettingsView(monitor: monitor)
                     if model.isRunning || model.result != nil {
@@ -224,6 +225,25 @@ struct SettingsView: View {
         }
     }
 
+    /// 控制进入游戏模式时是否自动按下窗口左上角关闭按钮，关闭所有已打开的窗口。
+    private var windowSettings: some View {
+        GroupBox("窗口") {
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle("游戏模式自动关闭所有窗口", isOn: Binding(
+                    get: { model.autoClosesWindows },
+                    set: model.setAutoClosesWindows
+                ))
+                .toggleStyle(.switch)
+                .disabled(model.isRunning)
+                Text("开启游戏模式时，按下其他应用窗口左上角的关闭按钮关闭所有已打开的窗口，不会退出应用。首次使用需要授予辅助功能权限。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(4)
+        }
+    }
+
     /// 直接开关当前准星，或通过四个常用预设和系统选色器更改本机保存的颜色。
     private var crosshairSettings: some View {
         GroupBox("屏幕准星") {
@@ -263,7 +283,9 @@ struct SettingsView: View {
     private var runningApps: some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 10) {
-                Text("勾选要保留的应用。当前有 \(quitCount) 个应用会收到退出请求。开启游戏模式时还会按下窗口左上角关闭按钮，关闭所有已打开的窗口，但不会因此退出应用。")
+                Text(model.autoClosesWindows
+                     ? "勾选要保留的应用。当前有 \(quitCount) 个应用会收到退出请求。开启游戏模式时还会按下窗口左上角关闭按钮，关闭所有已打开的窗口，但不会因此退出应用。"
+                     : "勾选要保留的应用。当前有 \(quitCount) 个应用会收到退出请求。")
                     .foregroundStyle(.secondary)
 
                 if model.runningApps.isEmpty {

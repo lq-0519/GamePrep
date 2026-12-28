@@ -20,6 +20,8 @@ struct GameModeConfirmationPreview {
     let quitApps: [AppEntry]
     /// 确认后只会关闭窗口、不会退出的应用，即保留运行但需要关闭窗口的应用。
     let windowApps: [AppEntry]
+    /// 本次开启游戏模式是否会执行关闭所有窗口的操作。
+    let closesWindows: Bool
 }
 
 /// 保存一次点击的实际结果，应用退出状态以本次检查结束时为准。
@@ -96,6 +98,8 @@ final class GamePrepModel: ObservableObject {
     @Published private(set) var autoLaunchApp: AppEntry?
     /// 控制进入游戏模式时是否自动显示准星。升级前没有此偏好时沿用自动显示。
     @Published private(set) var autoEnablesCrosshair: Bool
+    /// 控制进入游戏模式时是否自动关闭所有已打开的窗口。升级前没有此偏好时默认开启。
+    @Published private(set) var autoClosesWindows: Bool
     /// 控制游戏模式期间是否临时把系统充电上限提高到 100%。升级前没有此偏好时默认开启。
     @Published private(set) var chargesToFullInGameMode: Bool
     /// 充电上限调整或恢复失败时显示在设置开关旁的错误说明。
@@ -129,6 +133,8 @@ final class GamePrepModel: ObservableObject {
     private let autoLaunchAppKey = "gamePrepAutoLaunchApp"
     /// 保存用户对进入游戏模式自动显示准星的选择。
     private let autoEnableCrosshairKey = "gamePrepAutoEnablesCrosshair"
+    /// 保存用户对进入游戏模式自动关闭所有窗口的选择。
+    private let autoCloseWindowsKey = "gamePrepAutoClosesWindows"
     /// 保存用户对游戏模式充电至 100% 的选择。
     private let chargeToFullKey = "gamePrepChargesToFullInGameMode"
     /// 保存用户对游戏模式自动调整音频的选择。
@@ -149,6 +155,7 @@ final class GamePrepModel: ObservableObject {
         autoLaunchEnabled = defaults.object(forKey: autoLaunchEnabledKey) as? Bool ?? true
         autoLaunchApp = nil
         autoEnablesCrosshair = defaults.object(forKey: autoEnableCrosshairKey) as? Bool ?? true
+        autoClosesWindows = defaults.object(forKey: autoCloseWindowsKey) as? Bool ?? true
         chargesToFullInGameMode = defaults.object(forKey: chargeToFullKey) as? Bool ?? true
         batterySettingsError = nil
         autoAdjustsAudio = defaults.object(forKey: autoAdjustAudioKey) as? Bool ?? true
@@ -292,21 +299,28 @@ final class GamePrepModel: ObservableObject {
             )
         })
         let quitIDs = Set(quitApps.map(\.id))
-        let windowPIDs = SystemControls.processIdentifiersWithOpenWindows()
-        var windowSeen = Set<String>()
-        let windowApps = Self.sorted(windowClosingApplications().compactMap { app -> AppEntry? in
-            guard let id = app.bundleIdentifier,
-                  !quitIDs.contains(id),
-                  windowPIDs.contains(app.processIdentifier),
-                  windowSeen.insert(id).inserted else { return nil }
-            return AppEntry(
-                id: id,
-                name: app.localizedName ?? id,
-                icon: app.icon ?? workspace.icon(for: .applicationBundle),
-                path: app.bundleURL?.path
-            )
-        })
-        return GameModeConfirmationPreview(quitApps: quitApps, windowApps: windowApps)
+        var windowApps = [AppEntry]()
+        if autoClosesWindows {
+            let windowPIDs = SystemControls.processIdentifiersWithOpenWindows()
+            var windowSeen = Set<String>()
+            windowApps = Self.sorted(windowClosingApplications().compactMap { app -> AppEntry? in
+                guard let id = app.bundleIdentifier,
+                      !quitIDs.contains(id),
+                      windowPIDs.contains(app.processIdentifier),
+                      windowSeen.insert(id).inserted else { return nil }
+                return AppEntry(
+                    id: id,
+                    name: app.localizedName ?? id,
+                    icon: app.icon ?? workspace.icon(for: .applicationBundle),
+                    path: app.bundleURL?.path
+                )
+            })
+        }
+        return GameModeConfirmationPreview(
+            quitApps: quitApps,
+            windowApps: windowApps,
+            closesWindows: autoClosesWindows
+        )
     }
 
     /// 修改指定应用的白名单状态，并立即写入本机设置。
@@ -397,6 +411,14 @@ final class GamePrepModel: ObservableObject {
         guard !isRunning, enabled != autoEnablesCrosshair else { return }
         autoEnablesCrosshair = enabled
         defaults.set(enabled, forKey: autoEnableCrosshairKey)
+    }
+
+    /// 保存进入游戏模式时是否自动关闭所有已打开窗口的偏好，下一次开启游戏模式时按该选择执行。
+    /// - Parameter enabled: 是否在开启游戏模式后按下窗口左上角关闭按钮关闭所有窗口。
+    func setAutoClosesWindows(_ enabled: Bool) {
+        guard !isRunning, enabled != autoClosesWindows else { return }
+        autoClosesWindows = enabled
+        defaults.set(enabled, forKey: autoCloseWindowsKey)
     }
 
     /// 切换游戏模式充电至 100% 开关；游戏中修改时立即调整或恢复当前系统充电上限。
@@ -508,16 +530,23 @@ final class GamePrepModel: ObservableObject {
             _ = target.app.terminate()
         }
         let quitIDs = Set(targets.map(\.id))
-        let windowApplications = windowClosingApplications().compactMap { app -> (pid: pid_t, name: String)? in
-            guard let id = app.bundleIdentifier, !quitIDs.contains(id) else { return nil }
-            return (app.processIdentifier, app.localizedName ?? id)
-        }
 
         let input = autoSwitchesInput
             ? SystemControls.selectInput(.abc)
             : .skipped("自动切换输入法已关闭。")
-        // 退出目标会随进程结束自然关闭窗口，这里只按关闭按钮关闭保留运行应用的窗口。
-        async let windows = SystemControls.closeOpenWindows(in: windowApplications)
+        let windowTask: Task<StepResult, Never>?
+        if autoClosesWindows {
+            let windowApplications = windowClosingApplications().compactMap { app -> (pid: pid_t, name: String)? in
+                guard let id = app.bundleIdentifier, !quitIDs.contains(id) else { return nil }
+                return (app.processIdentifier, app.localizedName ?? id)
+            }
+            // 退出目标会随进程结束自然关闭窗口，这里只按关闭按钮关闭保留运行应用的窗口。
+            windowTask = Task { @MainActor in
+                await SystemControls.closeOpenWindows(in: windowApplications)
+            }
+        } else {
+            windowTask = nil
+        }
 
         // 清理应用和外屏准备可同时进行，退出确认仍按原来的等待上限处理。
         let deadline = ContinuousClock.now + .seconds(4)
@@ -545,7 +574,12 @@ final class GamePrepModel: ObservableObject {
                 closed.append(target.name)
             }
         }
-        let windowResult = await windows
+        let windowResult: StepResult
+        if let windowTask {
+            windowResult = await windowTask.value
+        } else {
+            windowResult = .skipped("自动关闭所有窗口已关闭。")
+        }
         let autoLaunch = await openAutoLaunchApp()
         return RunResult(
             finishedAt: Date(),

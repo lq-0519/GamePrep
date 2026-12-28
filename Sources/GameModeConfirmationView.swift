@@ -8,6 +8,8 @@ struct GameModeConfirmationView: View {
     private let quitApps: [AppEntry]
     /// 确认后只会关闭窗口、不会退出的应用。
     private let windowApps: [AppEntry]
+    /// 本次开启游戏模式是否会执行关闭所有窗口的操作。
+    private let closesWindows: Bool
     /// 用户点击取消时执行的回调，用于关闭弹窗且不改变游戏模式。
     private let onCancel: () -> Void
     /// 用户点击确认时执行的回调，用于关闭弹窗并开始开启游戏模式。
@@ -25,6 +27,7 @@ struct GameModeConfirmationView: View {
     ) {
         quitApps = preview.quitApps
         windowApps = preview.windowApps
+        closesWindows = preview.closesWindows
         self.onCancel = onCancel
         self.onConfirm = onConfirm
     }
@@ -34,13 +37,13 @@ struct GameModeConfirmationView: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("是否开启游戏模式？")
                 .font(.headline)
-            Text("确认后会关闭所有已打开的窗口，并彻底退出未保留的应用。")
+            Text(closesWindows ? "确认后会关闭所有已打开的窗口，并彻底退出未保留的应用。" : "确认后会彻底退出未保留的应用。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
             if quitApps.isEmpty && windowApps.isEmpty {
-                Text("当前没有需要关闭或退出的应用。")
+                Text(closesWindows ? "当前没有需要关闭或退出的应用。" : "当前没有需要退出的应用。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
