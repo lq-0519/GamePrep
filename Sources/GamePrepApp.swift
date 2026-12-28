@@ -38,11 +38,24 @@ final class GamePrepDelegate: NSObject, NSApplicationDelegate {
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
             button.setAccessibilityLabel("游戏模式")
         }
-        wantsGameMode = model.isGameModeEnabled
+        // 跨天残留的游戏模式会在启动后自动关闭，先按将关闭的状态收起准星和监控。
+        let willAutoDisable = model.shouldAutoDisableGameModeForNewDay
+        wantsGameMode = model.isGameModeEnabled && !willAutoDisable
         if wantsGameMode && model.autoEnablesCrosshair { crosshair.setEnabled(true) }
-        modeObservation = model.$isGameModeEnabled.sink { [weak self] enabled in // 首次订阅会立即收到从偏好设置恢复的状态。
-            self?.updateStatus(isEnabled: enabled) // 直接使用发布的新值，避免在属性写入前读到旧状态。
-        } // 会话状态改变时同步更新角标，即使切换任务仍在执行。
+        updateStatus(isEnabled: model.isGameModeEnabled)
+        modeObservation = model.$isGameModeEnabled
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] enabled in
+                guard let self else { return }
+                if !enabled {
+                    // 自动关闭跨天游戏模式时同步收起准星和监控浮层，保持界面与模型状态一致。
+                    self.wantsGameMode = false
+                    self.crosshair.setEnabled(false)
+                    self.monitor.isEnabled = false
+                }
+                self.updateStatus(isEnabled: enabled)
+            }
 
         let center = NSWorkspace.shared.notificationCenter
         center.addObserver(self, selector: #selector(runningApplicationsChanged(_:)),
@@ -54,6 +67,9 @@ final class GamePrepDelegate: NSObject, NSApplicationDelegate {
         loginItem.applyDefaultIfNeeded()
         if shouldShowSetup { showSettings() }
         monitor.start()
+        if willAutoDisable {
+            Task { @MainActor in await model.autoDisableGameModeForNewDayIfNeeded() }
+        }
     }
 
     /// 回到应用时更新登录时启动的状态，接受用户在系统设置中的操作。

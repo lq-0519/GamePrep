@@ -123,10 +123,12 @@ final class GamePrepModel: ObservableObject {
     private let chargeToFullKey = "gamePrepChargesToFullInGameMode"
     /// 保存用户对游戏模式自动调整音频的选择。
     private let autoAdjustAudioKey = "gamePrepAutoAdjustsAudio"
+    /// 保存游戏模式开启时所在本地日期的偏好设置键，格式为 yyyy-MM-dd，用于判断是否已经跨天。
+    private let gameModeStartDayKey = "gamePrepGameModeStartDay"
     /// 预约下一次充电上限恢复的一次性定时器，没有待恢复记录时保持为 nil。
     private var batteryRestoreTimer: Timer?
-    /// 监听系统唤醒通知，睡眠跨过零点后醒来时立即恢复充电上限。
-    private var batteryWakeObserver: NSObjectProtocol?
+    /// 监听系统唤醒、屏幕唤醒和会话恢复的通知，用于恢复充电上限并关闭跨天残留的游戏模式。
+    private var resumeObservers: [NSObjectProtocol] = []
 
     /// 读取本机白名单及上次结果，等设置页打开后再刷新运行列表。
     init() {
@@ -154,20 +156,67 @@ final class GamePrepModel: ObservableObject {
             // 旧版本固定打开 CrossOver，首次升级后保留同样的默认行为。
             autoLaunchApp = makeEntry(SavedApp(id: Self.crossOverBundleID, name: "CrossOver", path: nil))
         }
+        // 升级后缺少开启日期时先补记，避免把旧版本留下的会话误判成今天开启。
+        if isGameModeEnabled { _ = gameModeStartDay() }
         if let step = GameBattery.restoreIfNeeded(gameModeEnabled: isGameModeEnabled) {
             recordBatteryResult(step)
         }
-        startBatteryWakeMonitor()
+        startResumeMonitor()
         scheduleBatteryRestoreTimer()
     }
 
-    /// 注册系统唤醒通知，睡眠跨过零点后醒来时立即检查并恢复充电上限。
-    private func startBatteryWakeMonitor() {
-        batteryWakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in self?.restoreBatteryLimitIfNeeded() }
+    /// 判断当前是否需要在本次启动或唤醒时因跨天自动关闭游戏模式。
+    /// 只有已经完成设置、游戏模式仍开启、没有系统操作正在执行且开启日期早于今天时才返回 true。
+    var shouldAutoDisableGameModeForNewDay: Bool {
+        guard hasConfigured, isGameModeEnabled, !isRunning else { return false }
+        let startDay = defaults.string(forKey: gameModeStartDayKey) ?? gameModeStartDay()
+        return startDay != LocalDayKey.make()
+    }
+
+    /// 新一天首次使用电脑时自动关闭前一天遗留的游戏模式，按正常退出流程恢复触控板、输入法、音频和充电上限。
+    /// - Returns: 实际执行了自动关闭流程时返回 true，游戏模式已关闭或仍在当天时返回 false。
+    @discardableResult
+    func autoDisableGameModeForNewDayIfNeeded() async -> Bool {
+        guard shouldAutoDisableGameModeForNewDay else { return false }
+        await setGameModeEnabled(false)
+        return true
+    }
+
+    /// 注册系统唤醒、屏幕唤醒和会话恢复通知，仅在这些事件发生时按需检查，不增加常驻定时器或轮询。
+    private func startResumeMonitor() {
+        let center = NSWorkspace.shared.notificationCenter
+        let names: [Notification.Name] = [
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidWakeNotification,
+            NSWorkspace.sessionDidBecomeActiveNotification
+        ]
+        for name in names {
+            let observer = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in await self?.handleSystemResumed() }
+            }
+            resumeObservers.append(observer)
         }
+    }
+
+    /// 处理系统唤醒、屏幕唤醒或会话恢复后的补偿动作：先按需关闭跨天游戏模式，再检查充电上限是否需要恢复。
+    private func handleSystemResumed() async {
+        await autoDisableGameModeForNewDayIfNeeded()
+        restoreBatteryLimitIfNeeded()
+    }
+
+    /// 读取当前游戏模式会话的开启日期；升级后缺少记录时按上次进入结果补记，无法判断时记为今天。
+    /// - Returns: 当前游戏模式会话对应的本地日期键，格式为 yyyy-MM-dd。
+    private func gameModeStartDay() -> String {
+        if let saved = defaults.string(forKey: gameModeStartDayKey) { return saved }
+        let fallbackDate: Date
+        if let result, result.didExitGameMode != true {
+            fallbackDate = result.finishedAt
+        } else {
+            fallbackDate = Date()
+        }
+        let key = LocalDayKey.make(for: fallbackDate)
+        defaults.set(key, forKey: gameModeStartDayKey)
+        return key
     }
 
     /// 仅在存在待恢复快照时预约下一次恢复的一次性定时器，平时不保留周期性定时器。
@@ -375,6 +424,7 @@ final class GamePrepModel: ObservableObject {
         if enabled {
             isGameModeEnabled = true
             defaults.set(true, forKey: gameModeKey)
+            defaults.set(LocalDayKey.make(), forKey: gameModeStartDayKey)
             completed = await enterGameMode()
         } else {
             // 恢复依据实际备份，即使游戏中关闭调速时恢复失败，退出也会重试。
@@ -392,6 +442,7 @@ final class GamePrepModel: ObservableObject {
                                   didExitGameMode: true, trackpad: trackpad, battery: battery)
             isGameModeEnabled = false
             defaults.set(false, forKey: gameModeKey)
+            defaults.removeObject(forKey: gameModeStartDayKey)
         }
         result = completed
         if let data = try? JSONEncoder().encode(completed) { defaults.set(data, forKey: resultKey) }

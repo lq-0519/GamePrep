@@ -27,7 +27,7 @@ enum GameBattery {
     /// - Returns: 调整、跳过或失败的结果说明。
     static func enterGameMode() -> StepResult {
         // 跨天后残留的快照先恢复，避免把上一次的 100% 误记成这次的原值。
-        if let snapshot = loadSnapshot(), snapshot.activatedDayKey != currentDayKey() {
+        if let snapshot = loadSnapshot(), snapshot.activatedDayKey != LocalDayKey.make() {
             let restored = restore(snapshot)
             if !restored.succeeded && restored.skipped != true { return restored }
         }
@@ -46,7 +46,7 @@ enum GameBattery {
             return .skipped("未开启充电上限，系统默认充电到 100%。")
         }
         if limit >= 100 {
-            if let snapshot = loadSnapshot(), snapshot.activatedDayKey == currentDayKey() {
+            if let snapshot = loadSnapshot(), snapshot.activatedDayKey == LocalDayKey.make() {
                 return StepResult(succeeded: true, message: "充电上限已为 100%，退出游戏模式或跨天后恢复为 \(snapshot.originalLimit)%。")
             }
             return .skipped("充电上限已为 100%，无需调整。")
@@ -67,7 +67,7 @@ enum GameBattery {
             let value = confirmed.limit.map(String.init) ?? "未知"
             return StepResult(succeeded: false, message: "设置充电上限后回读为 \(value)%，未达到 100%。")
         }
-        saveSnapshot(ChargeLimitSnapshot(originalLimit: originalLimit, activatedDayKey: currentDayKey(), activatedAt: Date()))
+        saveSnapshot(ChargeLimitSnapshot(originalLimit: originalLimit, activatedDayKey: LocalDayKey.make(), activatedAt: Date()))
         return StepResult(succeeded: true, message: "充电上限已从 \(originalLimit)% 临时调整为 100%，退出游戏模式或跨天后恢复。")
     }
 
@@ -85,7 +85,7 @@ enum GameBattery {
     /// - Returns: 实际执行了恢复操作时返回步骤结果，不需要恢复时返回 nil。
     static func restoreIfNeeded(gameModeEnabled: Bool) -> StepResult? {
         guard let snapshot = loadSnapshot() else { return nil }
-        let sameDay = snapshot.activatedDayKey == currentDayKey()
+        let sameDay = snapshot.activatedDayKey == LocalDayKey.make()
         guard !gameModeEnabled || !sameDay else { return nil }
         return restore(snapshot)
     }
@@ -226,13 +226,5 @@ enum GameBattery {
     /// 清除充电上限快照，表示当前没有等待恢复的临时上限。
     private static func clearSnapshot() {
         defaults.removeObject(forKey: snapshotKey)
-    }
-
-    /// 按本机时区生成 yyyy-MM-dd 日期键，用于判断快照是否已经跨天。
-    /// - Parameter date: 需要生成日期键的时间，默认使用当前时间。
-    /// - Returns: 当前时区下对应的日期字符串。
-    private static func currentDayKey(for date: Date = Date()) -> String {
-        let components = Calendar.current.dateComponents([.year, .month, .day], from: date)
-        return String(format: "%04d-%02d-%02d", components.year ?? 0, components.month ?? 0, components.day ?? 0)
     }
 }
