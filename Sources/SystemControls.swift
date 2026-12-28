@@ -1,4 +1,6 @@
+import ApplicationServices
 import Carbon
+import CoreGraphics
 import Foundation
 
 /// 记录一项系统操作的最终结果，供设置页显示。
@@ -25,7 +27,7 @@ struct StepResult: Codable, Sendable {
     }
 }
 
-/// 集中处理游戏模式中的 Finder 窗口、系统输入源和输出音量操作。
+/// 集中处理游戏模式中的窗口关闭、系统输入源和输出音量操作。
 enum SystemControls {
     /// 游戏使用 ABC，退出后选择豆包的拼音输入模式。系统切换需要具体模式的标识。
     enum KeyboardInput: String {
@@ -77,88 +79,96 @@ enum SystemControls {
         }.value
     }
 
-    /// 在后台请求 Finder 关闭可关闭窗口，并回读结果。自动化等待不会占用界面线程。
+    /// 读取当前拥有普通窗口（图层 0）的进程标识，用于二次确认时筛出只会关闭窗口的应用。
+    /// - Returns: 拥有至少一个尺寸有效普通窗口的进程标识集合，不包含桌面元素。
+    static func processIdentifiersWithOpenWindows() -> Set<pid_t> {
+        guard let infoList = CGWindowListCopyWindowInfo(
+            [.optionAll, .excludeDesktopElements], kCGNullWindowID
+        ) as? [[String: Any]] else { return [] }
+        var pids = Set<pid_t>()
+        for info in infoList {
+            guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
+                  let ownerPID = info[kCGWindowOwnerPID as String] as? Int,
+                  let boundsInfo = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsInfo as CFDictionary),
+                  bounds.width >= 40, bounds.height >= 40 else { continue }
+            pids.insert(pid_t(ownerPID))
+        }
+        return pids
+    }
+
+    /// 关闭指定应用的所有窗口，操作等价于点击每个窗口左上角的关闭按钮，不会退出应用。
+    /// - Parameter applications: 需要关闭窗口的进程标识及显示名称，由主线程枚举后传入。
+    /// - Returns: 窗口关闭数量、跳过和失败情况的回读结果。
     @MainActor
-    static func closeFinderWindows() async -> StepResult {
-        await Task.detached(priority: .userInitiated) {
-            applyFinderWindowCleanup()
+    static func closeOpenWindows(in applications: [(pid: pid_t, name: String)]) async -> StepResult {
+        guard !applications.isEmpty else {
+            return StepResult(succeeded: true, message: "当前没有需要关闭的窗口。")
+        }
+        let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        guard AXIsProcessTrustedWithOptions([promptKey: true] as CFDictionary) else {
+            return StepResult(
+                succeeded: false,
+                message: "未获准控制其他窗口。请在「系统设置 → 隐私与安全性 → 辅助功能」中允许 GamePrep，之后再次开启游戏模式即可关闭窗口。"
+            )
+        }
+        return await Task.detached(priority: .userInitiated) {
+            applyWindowCleanup(applications: applications)
         }.value
     }
 
-    /// 枚举 Finder 窗口并按稳定标识逐个关闭。无关闭按钮的窗口（包括桌面）会被跳过。
-    /// 每次 Apple 事件和整个脚本都设有等待上限，遇到权限问题时保留独立的步骤结果。
-    private static func applyFinderWindowCleanup() -> StepResult {
-        let script = """
-            on closeableWindowIDs()
-                tell application id "com.apple.finder"
-                    set windowIDs to {}
-                    repeat with candidateRef in (get every window)
-                        set candidate to contents of candidateRef
-                        try
-                            if (closeable of candidate) is true then set end of windowIDs to id of candidate
-                        on error errorMessage number errorNumber
-                            if errorNumber is not -1728 then error errorMessage number errorNumber
-                        end try
-                    end repeat
-                    return windowIDs
-                end tell
-            end closeableWindowIDs
-
-            with timeout of 4 seconds
-                tell application id "com.apple.finder"
-                    if it is not running then return "not-running"
-                    set windowIDs to my closeableWindowIDs()
-                    set countBefore to length of windowIDs
-                    if countBefore is 0 then return "0:0:"
-                    set closeError to ""
-                    repeat with windowIDRef in windowIDs
-                        set targetID to contents of windowIDRef
-                        try
-                            close window id targetID
-                        on error errorMessage number errorNumber
-                            if errorNumber is -1743 then error errorMessage number errorNumber
-                            if errorNumber is not -1728 and closeError is "" then
-                                set closeError to "系统错误 " & errorNumber & ": " & errorMessage
-                            end if
-                        end try
-                    end repeat
-                    if it is not running then return "not-running"
-                    set countAfter to length of (my closeableWindowIDs())
-                    return (countBefore as text) & ":" & (countAfter as text) & ":" & closeError
-                end tell
-            end timeout
-            """
-        let result: (status: Int32, reason: Process.TerminationReason, reply: String)
-        do {
-            result = try executeAppleScript(script, timeout: .seconds(30))
-        } catch {
-            return StepResult(succeeded: false, message: "无法启动 Finder 窗口清理（\(error.localizedDescription)）。")
-        }
-
-        guard result.status == 0 else {
-            if result.reply.hasSuffix("(-1743)") {
-                return StepResult(succeeded: false, message: "未获准控制 Finder。可在「系统设置 → 隐私与安全性 → 自动化」中允许 GamePrep 控制 Finder。")
+    /// 通过辅助功能接口枚举各应用窗口并按下关闭按钮，无关闭按钮的窗口直接跳过。
+    /// - Parameter applications: 需要关闭窗口的进程标识及显示名称。
+    /// - Returns: 汇总后的窗口关闭结果。
+    private static func applyWindowCleanup(applications: [(pid: pid_t, name: String)]) -> StepResult {
+        var closedCount = 0
+        var skippedCount = 0
+        var failedCount = 0
+        var unresponsiveApps = [String]()
+        for application in applications {
+            let appElement = AXUIElementCreateApplication(application.pid)
+            AXUIElementSetMessagingTimeout(appElement, 1.0)
+            var windowsValue: CFTypeRef?
+            let windowsResult = AXUIElementCopyAttributeValue(
+                appElement, kAXWindowsAttribute as CFString, &windowsValue
+            )
+            if windowsResult == .cannotComplete {
+                unresponsiveApps.append(application.name)
+                continue
             }
-            if (result.reason == .uncaughtSignal && result.status == SIGTERM) || result.reply.hasSuffix("(-1712)") {
-                return StepResult(succeeded: false, message: "等待 Finder 响应或自动化授权超时，无法确认窗口关闭结果。")
+            guard windowsResult == .success, let windows = windowsValue as? [AXUIElement] else { continue }
+            for window in windows {
+                var closeButtonValue: CFTypeRef?
+                let buttonResult = AXUIElementCopyAttributeValue(
+                    window, kAXCloseButtonAttribute as CFString, &closeButtonValue
+                )
+                guard buttonResult == .success, let closeButtonValue else {
+                    skippedCount += 1
+                    continue
+                }
+                let closeButton = closeButtonValue as! AXUIElement
+                let pressResult = AXUIElementPerformAction(closeButton, kAXPressAction as CFString)
+                if pressResult == .success {
+                    closedCount += 1
+                } else {
+                    failedCount += 1
+                }
             }
-            let detail = result.reply.isEmpty ? "系统错误 \(result.status)" : result.reply
-            return StepResult(succeeded: false, message: "无法关闭或核对 Finder 窗口（\(detail)）。")
         }
-        if result.reply == "not-running" {
-            return StepResult(succeeded: true, message: "Finder 当前未运行。")
+        if closedCount == 0 && skippedCount == 0 && failedCount == 0 && unresponsiveApps.isEmpty {
+            return StepResult(succeeded: true, message: "当前没有需要关闭的窗口。")
         }
-
-        let fields = result.reply.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false)
-        guard fields.count == 3, let countBefore = Int(fields[0]), let remaining = Int(fields[1]) else {
-            return StepResult(succeeded: false, message: "无法确认 Finder 窗口关闭结果。")
+        var parts = [String]()
+        if closedCount > 0 { parts.append("已关闭 \(closedCount) 个窗口") }
+        if skippedCount > 0 { parts.append("跳过 \(skippedCount) 个无关闭按钮的窗口") }
+        if failedCount > 0 { parts.append("\(failedCount) 个窗口关闭失败") }
+        if !unresponsiveApps.isEmpty {
+            parts.append("\(unresponsiveApps.joined(separator: "、")) 未响应")
         }
-        let detail = fields[2].isEmpty ? "" : "（\(fields[2])）"
-        if remaining > 0 {
-            return StepResult(succeeded: false, message: "Finder 仍有 \(remaining) 个可关闭窗口\(detail)。")
-        }
-        let message = countBefore == 0 ? "Finder 没有需要关闭的窗口。" : "Finder 可关闭的窗口已关闭\(detail)。"
-        return StepResult(succeeded: true, message: message)
+        return StepResult(
+            succeeded: failedCount == 0 && unresponsiveApps.isEmpty,
+            message: parts.joined(separator: "，") + "。"
+        )
     }
 
     /// 在后台调用系统音量指令并收集输出，让菜单栏和设置窗口保持响应。

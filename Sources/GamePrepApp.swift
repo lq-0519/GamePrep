@@ -5,7 +5,7 @@ import SwiftUI
 
 /// 管理菜单栏交互和设置窗口，整个进程仅保留一个设置窗口实例。
 @MainActor
-final class GamePrepDelegate: NSObject, NSApplicationDelegate {
+final class GamePrepDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// 持有设置和执行状态，供菜单栏与设置窗口共同使用。
     private let model = GamePrepModel()
     /// 持有登录项管理对象，在启动和打开设置时同步系统状态。
@@ -26,6 +26,8 @@ final class GamePrepDelegate: NSObject, NSApplicationDelegate {
     private var wantsGameMode = false
     /// 同一时间仅执行一组系统操作，确保退出静音发生在开启音量设置完成之后。
     private var modeTask: Task<Void, Never>?
+    /// 开启游戏模式前显示在菜单栏图标下方的二次确认弹窗。
+    private var confirmationPopover: NSPopover?
 
     /// 安装菜单栏按钮和默认登录项，手动首次打开时显示设置。
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -51,6 +53,7 @@ final class GamePrepDelegate: NSObject, NSApplicationDelegate {
                 if !enabled {
                     // 自动关闭跨天游戏模式时同步收起准星和监控浮层，保持界面与模型状态一致。
                     self.wantsGameMode = false
+                    self.closeGameModeConfirmation()
                     self.crosshair.setEnabled(false)
                     self.monitor.isEnabled = false
                 }
@@ -86,6 +89,7 @@ final class GamePrepDelegate: NSObject, NSApplicationDelegate {
 
     /// 退出工具前主动关闭浮层并回收正在运行的采集器。
     func applicationWillTerminate(_ notification: Notification) {
+        closeGameModeConfirmation()
         crosshair.setEnabled(false)
         monitor.shutdown()
     }
@@ -99,6 +103,7 @@ final class GamePrepDelegate: NSObject, NSApplicationDelegate {
     /// 根据菜单栏按钮 `sender` 的点击类型打开设置或切换游戏模式。打开设置时以指针所在屏幕为准。
     @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
         guard NSApp.currentEvent?.type == .rightMouseUp, model.hasConfigured else {
+            closeGameModeConfirmation()
             // 菜单栏图标可出现在多块屏幕上，用全局指针位置区分点击来自哪块屏幕。
             let pointer = NSEvent.mouseLocation
             let screen = NSScreen.screens.first { NSMouseInRect(pointer, $0.frame, false) }
@@ -106,22 +111,90 @@ final class GamePrepDelegate: NSObject, NSApplicationDelegate {
             showSettings(on: screen)
             return
         }
+        // 从关闭状态开启时需要先二次确认；已经开启或正在切换时直接处理。
+        if !wantsGameMode && !model.isGameModeEnabled {
+            guard !model.isRunning, modeTask == nil, confirmationPopover == nil else { return }
+            showGameModeConfirmation(from: sender)
+            return
+        }
         wantsGameMode.toggle()
+        applyOverlayStateForModeChange()
+        startModeTransitionIfNeeded()
+        updateStatus(isEnabled: model.isGameModeEnabled) // 立即显示沙漏，并保留当前会话状态的角标。
+    }
+
+    /// 在菜单栏图标正下方展示开启游戏模式的二次确认弹窗。
+    /// - Parameter button: 被点击的菜单栏按钮，用作弹窗的锚点。
+    private func showGameModeConfirmation(from button: NSStatusBarButton) {
+        let preview = model.makeGameModeConfirmationPreview()
+        let content = GameModeConfirmationView(
+            preview: preview,
+            onCancel: { [weak self] in
+                self?.closeGameModeConfirmation()
+            },
+            onConfirm: { [weak self] in
+                self?.confirmGameModeEnable()
+            }
+        )
+        let controller = NSHostingController(rootView: content)
+        let fittingSize = controller.sizeThatFits(in: NSSize(width: 280, height: 460))
+        let contentSize = NSSize(width: 280, height: max(min(fittingSize.height, 460), 120))
+        controller.preferredContentSize = contentSize
+
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.animates = true
+        popover.delegate = self
+        popover.contentViewController = controller
+        popover.contentSize = contentSize
+        confirmationPopover = popover
+        // 菜单栏临时弹窗需要应用处于激活状态，按钮才能正常接收点击和键盘操作。
+        if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+    }
+
+    /// 用户确认后关闭二次确认弹窗，并开始执行开启游戏模式的流程。
+    private func confirmGameModeEnable() {
+        closeGameModeConfirmation()
+        wantsGameMode = true
+        applyOverlayStateForModeChange()
+        startModeTransitionIfNeeded()
+        updateStatus(isEnabled: model.isGameModeEnabled)
+    }
+
+    /// 关闭二次确认弹窗并释放引用，避免残留弹窗影响下一次右键。
+    private func closeGameModeConfirmation() {
+        confirmationPopover?.close()
+        confirmationPopover = nil
+    }
+
+    /// 弹窗因点击外部或按 Esc 自动收起时清理引用，保证下一次右键还能正常弹出确认。
+    /// - Parameter notification: 系统发出的弹窗关闭通知。
+    func popoverDidClose(_ notification: Notification) {
+        guard let popover = notification.object as? NSPopover,
+              popover === confirmationPopover else { return }
+        confirmationPopover = nil
+    }
+
+    /// 根据最新的目标状态同步准星和监控浮层，开启时遵循自动显示准星的设置。
+    private func applyOverlayStateForModeChange() {
         // 关闭游戏模式时始终收起准星；开启时仅在自动显示开关打开时自动显示。
         if !wantsGameMode || model.autoEnablesCrosshair {
             crosshair.setEnabled(wantsGameMode)
         }
         monitor.isEnabled = wantsGameMode
-        if modeTask == nil {
-            modeTask = Task { @MainActor in
-                while wantsGameMode != model.isGameModeEnabled {
-                    await model.setGameModeEnabled(wantsGameMode)
-                }
-                modeTask = nil
-                updateStatus(isEnabled: model.isGameModeEnabled) // 切换完成后恢复手柄，显示最终状态。
+    }
+
+    /// 在需要时启动串行切换任务，直到模型状态与最新点击目标一致。
+    private func startModeTransitionIfNeeded() {
+        guard modeTask == nil else { return }
+        modeTask = Task { @MainActor in
+            while wantsGameMode != model.isGameModeEnabled {
+                await model.setGameModeEnabled(wantsGameMode)
             }
+            modeTask = nil
+            updateStatus(isEnabled: model.isGameModeEnabled) // 切换完成后恢复手柄，显示最终状态。
         }
-        updateStatus(isEnabled: model.isGameModeEnabled) // 立即显示沙漏，并保留当前会话状态的角标。
     }
 
     /// 更新设置页的进程列表，并让浮层丢弃已退出进程的帧率数据。

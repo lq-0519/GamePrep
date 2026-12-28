@@ -263,7 +263,7 @@ struct SettingsView: View {
     private var runningApps: some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 10) {
-                Text("勾选要保留的应用。当前有 \(quitCount) 个应用会收到退出请求。游戏模式也会关闭访达窗口。")
+                Text("勾选要保留的应用。当前有 \(quitCount) 个应用会收到退出请求。开启游戏模式时还会按下窗口左上角关闭按钮，关闭所有已打开的窗口，但不会因此退出应用。")
                     .foregroundStyle(.secondary)
 
                 if model.runningApps.isEmpty {
@@ -351,6 +351,7 @@ struct SettingsView: View {
                     if let audio = result.externalAudio { stepRow(audio) }
                     if let display = result.externalDisplay { stepRow(display) }
                     stepRow(result.volume)
+                    if let windows = result.windows { stepRow(windows) }
                     if let finder = result.finder { stepRow(finder) }
                     if let autoLaunch = result.autoLaunch { stepRow(autoLaunch) }
 

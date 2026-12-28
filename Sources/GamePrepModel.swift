@@ -14,6 +14,14 @@ struct AppEntry: Identifiable {
     fileprivate let path: String?
 }
 
+/// 开启游戏模式前二次确认弹窗展示的应用集合。
+struct GameModeConfirmationPreview {
+    /// 确认后会被彻底退出的应用，即不在白名单中的运行应用。
+    let quitApps: [AppEntry]
+    /// 确认后只会关闭窗口、不会退出的应用，即保留运行但需要关闭窗口的应用。
+    let windowApps: [AppEntry]
+}
+
 /// 保存一次点击的实际结果，应用退出状态以本次检查结束时为准。
 struct RunResult: Codable {
     /// 各项准备动作完成并检查退出状态的时间。
@@ -28,6 +36,8 @@ struct RunResult: Codable {
     let volume: StepResult
     /// 访达窗口关闭后的回读结果，旧版记录中没有这一项。
     let finder: StepResult?
+    /// 关闭其他应用窗口后的回读结果，旧版记录中没有这一项。
+    let windows: StepResult?
     /// 外接显示器的媒体输出切换结果；没有选中外屏时由显示步骤说明原因。
     let externalAudio: StepResult?
     /// 外屏检测及 2560 × 1440 HiDPI 切换的结果，旧版记录中没有这一项。
@@ -43,7 +53,7 @@ struct RunResult: Codable {
 
     /// 持久化字段沿用旧键名，保证升级后仍能读取上次执行记录。
     private enum CodingKeys: String, CodingKey {
-        case finishedAt, closed, remaining, input, volume, finder
+        case finishedAt, closed, remaining, input, volume, finder, windows
         case externalAudio, externalDisplay, didExitGameMode, trackpad, battery
         case autoLaunch = "crossOver"
     }
@@ -267,6 +277,38 @@ final class GamePrepModel: ObservableObject {
         })
     }
 
+    /// 生成开启游戏模式二次确认的应用预览，分类口径与实际执行流程保持一致。
+    /// - Returns: 即将彻底退出的应用，以及只会关闭窗口、不会退出的应用。
+    func makeGameModeConfirmationPreview() -> GameModeConfirmationPreview {
+        let allowedIDs = Set(whitelist.map(\.id))
+        var quitSeen = Set<String>()
+        let quitApps = Self.sorted(eligibleApplications().compactMap { app -> AppEntry? in
+            guard let id = app.bundleIdentifier, !allowedIDs.contains(id), quitSeen.insert(id).inserted else { return nil }
+            return AppEntry(
+                id: id,
+                name: app.localizedName ?? id,
+                icon: app.icon ?? workspace.icon(for: .applicationBundle),
+                path: app.bundleURL?.path
+            )
+        })
+        let quitIDs = Set(quitApps.map(\.id))
+        let windowPIDs = SystemControls.processIdentifiersWithOpenWindows()
+        var windowSeen = Set<String>()
+        let windowApps = Self.sorted(windowClosingApplications().compactMap { app -> AppEntry? in
+            guard let id = app.bundleIdentifier,
+                  !quitIDs.contains(id),
+                  windowPIDs.contains(app.processIdentifier),
+                  windowSeen.insert(id).inserted else { return nil }
+            return AppEntry(
+                id: id,
+                name: app.localizedName ?? id,
+                icon: app.icon ?? workspace.icon(for: .applicationBundle),
+                path: app.bundleURL?.path
+            )
+        })
+        return GameModeConfirmationPreview(quitApps: quitApps, windowApps: windowApps)
+    }
+
     /// 修改指定应用的白名单状态，并立即写入本机设置。
     func setAllowed(_ app: AppEntry, allowed: Bool) {
         guard !isRunning else { return }
@@ -438,7 +480,7 @@ final class GamePrepModel: ObservableObject {
                 ? await SystemControls.setOutputVolume(muted: true)
                 : .skipped("自动调整音频已关闭。")
             completed = RunResult(finishedAt: Date(), closed: [], remaining: [], input: input, volume: volume,
-                                  finder: nil, externalAudio: nil, externalDisplay: nil, autoLaunch: nil,
+                                  finder: nil, windows: nil, externalAudio: nil, externalDisplay: nil, autoLaunch: nil,
                                   didExitGameMode: true, trackpad: trackpad, battery: battery)
             isGameModeEnabled = false
             defaults.set(false, forKey: gameModeKey)
@@ -465,11 +507,17 @@ final class GamePrepModel: ObservableObject {
             // 退出请求发出后，应用可以继续提示保存或取消退出。
             _ = target.app.terminate()
         }
+        let quitIDs = Set(targets.map(\.id))
+        let windowApplications = windowClosingApplications().compactMap { app -> (pid: pid_t, name: String)? in
+            guard let id = app.bundleIdentifier, !quitIDs.contains(id) else { return nil }
+            return (app.processIdentifier, app.localizedName ?? id)
+        }
 
         let input = autoSwitchesInput
             ? SystemControls.selectInput(.abc)
             : .skipped("自动切换输入法已关闭。")
-        async let finder = SystemControls.closeFinderWindows()
+        // 退出目标会随进程结束自然关闭窗口，这里只按关闭按钮关闭保留运行应用的窗口。
+        async let windows = SystemControls.closeOpenWindows(in: windowApplications)
 
         // 清理应用和外屏准备可同时进行，退出确认仍按原来的等待上限处理。
         let deadline = ContinuousClock.now + .seconds(4)
@@ -497,7 +545,7 @@ final class GamePrepModel: ObservableObject {
                 closed.append(target.name)
             }
         }
-        let finderResult = await finder
+        let windowResult = await windows
         let autoLaunch = await openAutoLaunchApp()
         return RunResult(
             finishedAt: Date(),
@@ -505,7 +553,8 @@ final class GamePrepModel: ObservableObject {
             remaining: remaining.sorted { $0.localizedStandardCompare($1) == .orderedAscending },
             input: input,
             volume: volume,
-            finder: finderResult,
+            finder: nil,
+            windows: windowResult,
             externalAudio: external.audio,
             externalDisplay: external.display,
             autoLaunch: autoLaunch,
@@ -527,6 +576,21 @@ final class GamePrepModel: ObservableObject {
                   protectedID != id,
                   let url = app.bundleURL else { return false }
             return !url.path.hasPrefix("/System/Library/")
+        }
+    }
+
+    /// 枚举需要关闭窗口的应用进程，覆盖普通应用、访达以及带窗口的菜单栏应用。
+    /// - Returns: 排除当前工具自身和系统界面组件后的运行应用列表。
+    private func windowClosingApplications() -> [NSRunningApplication] {
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        return workspace.runningApplications.filter { app in
+            guard !app.isTerminated,
+                  app.processIdentifier != selfPID,
+                  let id = app.bundleIdentifier, !id.isEmpty,
+                  let url = app.bundleURL else { return false }
+            if id == "com.apple.finder" { return true }
+            guard !url.path.hasPrefix("/System/Library/") else { return false }
+            return app.activationPolicy != .prohibited
         }
     }
 
