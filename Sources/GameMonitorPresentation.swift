@@ -21,9 +21,10 @@ final class GameMonitorHUD {
     }
 
     /// 以整块屏幕的边缘摆放角标，上方避开菜单栏和开孔，透明度同时应用于文字和底板。
+    /// `layout` 决定各指标纵向排列还是横向平铺。
     /// `coveringWindowLayer` 表示同屏前台全屏窗口的层级，没有这类窗口时恢复普通层级。
     func show(
-        lines: [String], corner: GameMonitorCorner, fontSize: Double, transparency: Double,
+        lines: [String], layout: GameMonitorLayout, corner: GameMonitorCorner, fontSize: Double, transparency: Double,
         screen: NSScreen, coveringWindowLayer: Int?
     ) {
         let frame = screen.frame
@@ -36,7 +37,7 @@ final class GameMonitorHUD {
             return
         }
 
-        content.update(lines: lines, fontSize: fontSize)
+        content.update(lines: lines, fontSize: fontSize, layout: layout)
         let size = content.preferredSize
         guard frame.height - topInset >= size.height + 2 * margin else {
             hide()
@@ -88,8 +89,14 @@ private final class GameMonitorHUDContent: NSView {
     /// 保留上一批指标文字，用于去重和下一次重绘。
     private var lines: [String] = []
 
+    /// 当前采用的排列方式，切换后重新测量尺寸并重绘所有指标。
+    private var layout: GameMonitorLayout = .vertical
+
     /// 以当前字体求出的行高，留出字体回退和指标之间所需的间距。
     private var lineHeight: CGFloat { ceil(font.ascender - font.descender + font.leading) + 3 }
+
+    /// 横向平铺时相邻两项之间的间距，随字号放大以保持清晰分隔。
+    private var itemSpacing: CGFloat { ceil(font.pointSize) }
 
     /// 文字与浮层边沿之间的留白，测量和绘制使用同一尺寸。
     private let horizontalPadding: CGFloat = 10
@@ -103,29 +110,56 @@ private final class GameMonitorHUDContent: NSView {
     /// 使第一条指标从浮层顶边开始，文字向下依次排列。
     override var isFlipped: Bool { true }
 
-    /// 仅在字号或指标变化时更新内容，避免重复测量和标记重绘。
-    func update(lines: [String], fontSize: Double) {
+    /// 仅在指标、字号或排列方式变化时更新内容，避免重复测量和标记重绘。
+    /// - Parameters:
+    ///   - lines: 按指标顺序排列好的读数文本，每一项独立显示。
+    ///   - fontSize: 所有读数共用的字号，以 AppKit 点为单位。
+    ///   - layout: 读数的排列方式，纵向时每项一行，横向时所有项平铺在同一行。
+    func update(lines: [String], fontSize: Double, layout: GameMonitorLayout) {
         let size = CGFloat(fontSize)
-        guard self.lines != lines || font.pointSize != size else { return }
+        guard self.lines != lines || font.pointSize != size || self.layout != layout else { return }
         self.lines = lines
+        self.layout = layout
         if font.pointSize != size {
             font = .monospacedSystemFont(ofSize: size, weight: .medium)
         }
-        let longest = lines.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
-        preferredSize = NSSize(
-            width: ceil(longest) + 2 * horizontalPadding,
-            height: CGFloat(lines.count) * lineHeight + 2 * verticalPadding
-        )
+        let widths = lines.map { ceil(($0 as NSString).size(withAttributes: [.font: font]).width) }
+        switch layout {
+        case .vertical:
+            let longest = widths.max() ?? 0
+            preferredSize = NSSize(
+                width: longest + 2 * horizontalPadding,
+                height: CGFloat(lines.count) * lineHeight + 2 * verticalPadding
+            )
+        case .horizontal:
+            let spacing = CGFloat(max(0, lines.count - 1)) * itemSpacing
+            preferredSize = NSSize(
+                width: widths.reduce(0, +) + spacing + 2 * horizontalPadding,
+                height: lineHeight + 2 * verticalPadding
+            )
+        }
         setAccessibilityLabel(lines.joined(separator: "，"))
         needsDisplay = true
     }
 
-    /// 将每条指标限制在一行，空间不足时截断尾部，防止文字溢出浮层边沿。
+    /// 绘制半透明圆角底板，并按当前排列方式摆放每一项指标。
     override func draw(_ dirtyRect: NSRect) {
         NSColor.black.withAlphaComponent(0.78).setFill()
         NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
-        let width = max(0, bounds.width - 2 * horizontalPadding)
         let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.white]
+        switch layout {
+        case .vertical:
+            drawVertically(attributes: attributes)
+        case .horizontal:
+            drawHorizontally(attributes: attributes)
+        }
+    }
+
+    /// 在纵向排列下逐行绘制指标，每行占满可用宽度并在空间不足时截断尾部。
+    /// - Parameters:
+    ///   - attributes: 所有指标共用的字体和文字颜色。
+    private func drawVertically(attributes: [NSAttributedString.Key: Any]) {
+        let width = max(0, bounds.width - 2 * horizontalPadding)
         for (index, line) in lines.enumerated() {
             let row = NSRect(
                 x: horizontalPadding,
@@ -139,6 +173,35 @@ private final class GameMonitorHUDContent: NSView {
                 attributes: attributes,
                 context: nil
             )
+        }
+    }
+
+    /// 在横向平铺下把所有指标放在同一行，按自然宽度从左到右依次绘制。
+    /// 面板被屏幕宽度收窄时按同一比例压缩各列宽度和间距，放不下的文字截断尾部。
+    /// - Parameters:
+    ///   - attributes: 所有指标共用的字体和文字颜色。
+    private func drawHorizontally(attributes: [NSAttributedString.Key: Any]) {
+        let available = max(0, bounds.width - 2 * horizontalPadding)
+        let widths = lines.map { ceil(($0 as NSString).size(withAttributes: [.font: font]).width) }
+        let spacing = CGFloat(max(0, lines.count - 1)) * itemSpacing
+        let naturalWidth = widths.reduce(0, +) + spacing
+        let scale = naturalWidth > 0 ? min(1, available / naturalWidth) : 1
+        var x = horizontalPadding
+        for (index, line) in lines.enumerated() {
+            let width = widths[index] * scale
+            let column = NSRect(
+                x: x,
+                y: verticalPadding,
+                width: width,
+                height: lineHeight
+            )
+            (line as NSString).draw(
+                with: column,
+                options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+                attributes: attributes,
+                context: nil
+            )
+            x += width + (index < lines.count - 1 ? itemSpacing * scale : 0)
         }
     }
 }
@@ -170,6 +233,13 @@ struct GameMonitorSettingsView: View {
                 Picker("屏幕位置", selection: $monitor.corner) {
                     ForEach(GameMonitorCorner.allCases) { corner in
                         Text(corner.title).tag(corner)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                Picker("展示方式", selection: $monitor.layout) {
+                    ForEach(GameMonitorLayout.allCases) { layout in
+                        Text(layout.title).tag(layout)
                     }
                 }
                 .pickerStyle(.segmented)

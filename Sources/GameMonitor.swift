@@ -51,6 +51,25 @@ enum GameMonitorCorner: String, CaseIterable, Codable, Sendable, Identifiable {
     }
 }
 
+/// 监控浮层中各项指标的排列方式。
+enum GameMonitorLayout: String, CaseIterable, Codable, Sendable, Identifiable {
+    /// 每项指标占一行，从上到下依次排列。
+    case vertical
+    /// 所有指标横向平铺在同一行。
+    case horizontal
+
+    /// 设置页用原始值匹配排列方式选项。
+    var id: String { rawValue }
+
+    /// 展示方式选择器中的中文标签。
+    var title: String {
+        switch self {
+        case .vertical: "纵向排列"
+        case .horizontal: "横向平铺"
+        }
+    }
+}
+
 /// 根据前台游戏的帧率决定浮层是否显示，并在显示时采集勾选的系统指标。
 @MainActor
 final class GameMonitor: ObservableObject {
@@ -78,6 +97,15 @@ final class GameMonitor: ObservableObject {
     /// 所有读数使用同一个角标位置，正在显示时立即重新定位。
     @Published var corner: GameMonitorCorner {
         didSet {
+            saveSettings()
+            render()
+        }
+    }
+
+    /// 所有指标的排列方式，切换后立即用当前读数重新绘制浮层。
+    @Published var layout: GameMonitorLayout {
+        didSet {
+            guard layout != oldValue else { return }
             saveSettings()
             render()
         }
@@ -125,6 +153,8 @@ final class GameMonitor: ObservableObject {
         var metrics: Set<GameMonitorMetric> = [.fps]
         /// 新安装时把角标放在右上方。
         var corner: GameMonitorCorner = .topRight
+        /// 旧版本的设置缺少此字段时保持从上到下的排列。
+        var layout: GameMonitorLayout?
         /// 新安装时以紧凑的字号显示读数。
         var fontSize: Double = 12
         /// 旧版偏好缺少此字段时保留原有面板外观。
@@ -172,6 +202,7 @@ final class GameMonitor: ObservableObject {
         isEnabled = options.isEnabled ?? false
         metrics = data == nil && !GameFPSMonitor.isSupported ? [] : options.metrics
         corner = options.corner
+        layout = options.layout ?? .vertical
         fontSize = min(24, max(10, options.fontSize))
         let range = Self.transparencyRange
         transparency = min(range.upperBound, max(range.lowerBound, options.transparency ?? range.lowerBound))
@@ -213,7 +244,7 @@ final class GameMonitor: ObservableObject {
     /// 将开关、勾选、字号、透明度、位置和屏幕选择一起保存在本机。
     private func saveSettings() {
         let options = Options(
-            isEnabled: isEnabled, metrics: metrics, corner: corner, fontSize: fontSize,
+            isEnabled: isEnabled, metrics: metrics, corner: corner, layout: layout, fontSize: fontSize,
             transparency: transparency, preferredDisplayID: preferredDisplayID
         )
         if let data = try? JSONEncoder().encode(options) {
@@ -348,7 +379,7 @@ final class GameMonitor: ObservableObject {
             }
         }
         hud.show(
-            lines: lines, corner: corner, fontSize: fontSize, transparency: transparency,
+            lines: lines, layout: layout, corner: corner, fontSize: fontSize, transparency: transparency,
             screen: displayPlacement.screen, coveringWindowLayer: displayPlacement.coveringWindowLayer
         )
     }
